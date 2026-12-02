@@ -19,16 +19,15 @@ export const executeVoiceCommands = async (userId, functionCalls) => {
 
       // if add_expense be there then we need to create the instance and then we need to push in the results array
       case 'add_expense': {
-        const { title, category, amount, currency } = args;
-        const newExpense = await Expense.create({
-          userId,
+        const { title, category, amount, currency, ipoAccountId } = args;
+        await expenseService.createExpenses(userId, [{
           title,
           category,
           amount,
           currency,
-          expenseDateTime: new Date(),
-          source: 'voice'
-        });
+          type: 'Debit',
+          ipoAccountId: ipoAccountId || null
+        }], 'voice');
         results.push(`Added expense: ${title} (${amount} ${currency}) in ${category}`);
         break;
       }

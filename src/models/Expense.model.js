@@ -47,7 +47,13 @@ const expenseSchema = new mongoose.Schema({
     default: 'Debit'
   },
   person: { type: String, default: null },
-  transactionDate: { type: String, default: null }
+  transactionDate: { type: String, default: null },
+  ipoAccountId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'IpoAccount',
+    default: null,
+    index: true
+  }
 }, { timestamps: true });
 
 // Compound index for optimizing queries filtering by user and date

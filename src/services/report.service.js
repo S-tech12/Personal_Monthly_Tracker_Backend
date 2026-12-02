@@ -333,13 +333,31 @@ export const sendScheduledReport = async (user, groupedExpenses, periodLabel, pe
   await createNotification(user._id, "report-sent", `Your ${periodLabel} has been sent to your email.`);
 };
 
-// it will used to send the expense report of the current month
-export const sendCurrentMonthReport = async (userId) => {
-  // first it will fetch the current month's start date
-  const startDate = dayjs().startOf('month').toDate();
+// it will used to send the expense report (current month by default, or custom fromDate/toDate)
+export const sendCurrentMonthReport = async (userId, options = {}) => {
+  const { fromDate, toDate } = options || {};
+  let startDate;
+  let endDate;
+  let isCustom = false;
 
-  // end date will be our current date
-  const endDate = new Date();
+  if (fromDate || toDate) {
+    if (!fromDate || !toDate || !dayjs(fromDate).isValid() || !dayjs(toDate).isValid()) {
+      const error = new Error('Both valid From Date and To Date are required');
+      error.statusCode = 400;
+      throw error;
+    }
+    startDate = dayjs(fromDate).startOf('day').toDate();
+    endDate = dayjs(toDate).endOf('day').toDate();
+    if (startDate > endDate) {
+      const error = new Error('From Date cannot be after To Date');
+      error.statusCode = 400;
+      throw error;
+    }
+    isCustom = true;
+  } else {
+    startDate = dayjs().startOf('month').toDate();
+    endDate = dayjs().endOf('month').toDate();
+  }
 
   // i don't know from this
   const targetUserIds = await familyService.getVisibleUserIds(userId);
@@ -350,7 +368,7 @@ export const sendCurrentMonthReport = async (userId) => {
   const perPersonTotals = await getPerPersonTotals(objectIdTargetUserIds, startDate, endDate);
 
   if (!groupedExpenses || groupedExpenses.length === 0) {
-    const error = new Error("No expenses found for this month yet");
+    const error = new Error(isCustom ? 'No transactions found in the selected date range' : 'No expenses found for this month yet');
     error.statusCode = 400;
     throw error;
   }
@@ -358,7 +376,7 @@ export const sendCurrentMonthReport = async (userId) => {
   const user = await User.findById(userId);
   if (!user) throw new Error("User not found");
 
-  const startLabel = dayjs(startDate).format('D MMM');
+  const startLabel = dayjs(startDate).format('D MMM YYYY');
   const endLabel = dayjs(endDate).format('D MMM YYYY');
   const periodLabel = `Report (${startLabel} - ${endLabel})`;
 
@@ -368,7 +386,7 @@ export const sendCurrentMonthReport = async (userId) => {
     from: `"Spendly" <${process.env.EMAIL_USER}>`,
     to: user.email,
     subject: `Your Spendly Report (${startLabel} - ${endLabel})`,
-    text: `Please find attached your current month's report (${startLabel} - ${endLabel}).`,
+    text: `Please find attached your ${isCustom ? 'custom date' : "current month's"} report (${startLabel} - ${endLabel}).`,
     attachments: [
       {
         filename: `Report_${startLabel.replace(/ /g, '_')}_to_${endLabel.replace(/ /g, '_')}.pdf`,
@@ -378,9 +396,9 @@ export const sendCurrentMonthReport = async (userId) => {
   };
 
   await transporter.sendMail(mailOptions);
-  await createNotification(userId, "report-sent", `Your current month's report (${startLabel} - ${endLabel}) has been sent to your email.`);
+  await createNotification(userId, "report-sent", `Your report (${startLabel} - ${endLabel}) has been sent to your email.`);
 
-  return { success: true };
+  return { success: true, periodLabel };
 };
 
 export const sendVoiceRequestedReport = async (userId, transcript) => {

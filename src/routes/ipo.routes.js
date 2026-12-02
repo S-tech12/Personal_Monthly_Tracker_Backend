@@ -1,0 +1,79 @@
+import { Router } from 'express';
+import {
+  createAccount,
+  getAccounts,
+  getAccount,
+  updateAccount,
+  deleteAccount
+} from '../controllers/ipoAccount.controller.js';
+import {
+  createUpcomingIpo,
+  getUpcomingIpos,
+  getUpcomingIpo,
+  updateUpcomingIpo,
+  deleteUpcomingIpo
+} from '../controllers/upcomingIpo.controller.js';
+import {
+  applyIpo,
+  getApplications,
+  getNeedsAction,
+  updateStatus,
+  updateResultsBulk
+} from '../controllers/ipoApplication.controller.js';
+import {
+  getStockAccounts,
+  getStockAccountDetail,
+  createStockHolding,
+  updateStockHolding,
+  deleteStockHolding,
+  recordStockTransaction,
+  emailStockReport
+} from '../controllers/stockAccount.controller.js';
+import {
+  upsertTodayReturns,
+  getTodayReturns,
+  getCurrentWeekReturns,
+  getHistoryReturns
+} from '../controllers/dailyReturn.controller.js';
+import { protect } from '../middlewares/auth.middleware.js';
+
+const router = Router();
+
+// Accounts CRUD
+router.post('/accounts', protect, createAccount);
+router.get('/accounts', protect, getAccounts);
+router.get('/accounts/:id', protect, getAccount);
+router.put('/accounts/:id', protect, updateAccount);
+router.delete('/accounts/:id', protect, deleteAccount);
+
+// Upcoming IPOs CRUD
+router.post('/upcoming', protect, createUpcomingIpo);
+router.get('/upcoming', protect, getUpcomingIpos);
+router.get('/upcoming/:id', protect, getUpcomingIpo);
+router.put('/upcoming/:id', protect, updateUpcomingIpo);
+router.delete('/upcoming/:id', protect, deleteUpcomingIpo);
+
+// Applications & Needs Action
+router.post('/applications', protect, applyIpo);
+router.get('/applications', protect, getApplications);
+router.get('/applications/needs-action', protect, getNeedsAction);
+router.post('/applications/update-results', protect, updateResultsBulk);
+router.put('/applications/:id/status', protect, updateStatus);
+
+// Stock Accounts & Holdings
+router.get('/stock-accounts', protect, getStockAccounts);
+router.post('/stock-accounts/email-report', protect, emailStockReport);
+router.post('/stock-accounts/transaction', protect, recordStockTransaction);
+router.post('/stock-accounts/holdings', protect, createStockHolding);
+router.put('/stock-accounts/holdings/:id', protect, updateStockHolding);
+router.delete('/stock-accounts/holdings/:id', protect, deleteStockHolding);
+router.get('/stock-accounts/:accountId', protect, getStockAccountDetail);
+
+// Daily Returns & History
+router.post('/daily-returns/today', protect, upsertTodayReturns);
+router.get('/daily-returns/today', protect, getTodayReturns);
+router.get('/daily-returns/current-week', protect, getCurrentWeekReturns);
+router.get('/daily-returns/history', protect, getHistoryReturns);
+
+export default router;
+

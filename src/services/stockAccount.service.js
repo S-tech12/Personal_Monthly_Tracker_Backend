@@ -1,0 +1,339 @@
+import mongoose from 'mongoose';
+import IpoAccount from '../models/IpoAccount.model.js';
+import StockHolding from '../models/StockHolding.model.js';
+import Expense from '../models/Expense.model.js';
+
+const createHttpError = (statusCode, message) => {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+};
+
+const computeTotals = (holdings) => {
+  const totalInvested = holdings.reduce((sum, h) => sum + (Number(h.investedAmount) || 0), 0);
+  const totalReturns = holdings.reduce((sum, h) => sum + (Number(h.currentValue) || 0), 0);
+  const netProfit = totalReturns - totalInvested;
+  const profitPct = totalInvested > 0 ? (netProfit / totalInvested) * 100 : 0;
+
+  return {
+    totalInvested,
+    totalReturns,
+    netProfit,
+    profitPct,
+    holdingsCount: holdings.length
+  };
+};
+
+export const getStockAccountsSummary = async (userId) => {
+  const [accounts, holdings] = await Promise.all([
+    IpoAccount.find({ userId }).sort({ createdAt: -1 }).lean(),
+    StockHolding.find({ userId, status: 'holding' }).sort({ createdAt: -1 }).lean()
+  ]);
+
+  return accounts.map((acc) => {
+    const accId = String(acc._id);
+    const accHoldings = holdings.filter((h) => String(h.accountId) === accId);
+    const metrics = computeTotals(accHoldings);
+
+    return {
+      id: accId,
+      _id: acc._id,
+      nickname: acc.nickname,
+      brokerName: acc.brokerName,
+      balance: Number(acc.balance) || 0,
+      lastVerifiedAt: acc.lastVerifiedAt,
+      ...metrics,
+      holdings: accHoldings.map((h) => ({
+        ...h,
+        id: String(h._id),
+        accountId: String(h.accountId)
+      }))
+    };
+  });
+};
+
+export const getStockAccountDetail = async (userId, accountId) => {
+  if (!mongoose.Types.ObjectId.isValid(accountId)) {
+    throw createHttpError(400, 'Invalid account ID');
+  }
+
+  const account = await IpoAccount.findOne({ _id: accountId, userId }).lean();
+  if (!account) {
+    throw createHttpError(404, 'Account not found');
+  }
+
+  const holdings = await StockHolding.find({ userId, accountId, status: 'holding' })
+    .sort({ createdAt: -1 })
+    .lean();
+
+  const metrics = computeTotals(holdings);
+
+  return {
+    id: String(account._id),
+    _id: account._id,
+    nickname: account.nickname,
+    brokerName: account.brokerName,
+    balance: Number(account.balance) || 0,
+    lastVerifiedAt: account.lastVerifiedAt,
+    ...metrics,
+    holdings: holdings.map((h) => ({
+      ...h,
+      id: String(h._id),
+      accountId: String(h.accountId)
+    }))
+  };
+};
+
+export const createStockHolding = async (userId, data) => {
+  const { accountId, stockName, quantity, buyPrice, currentPrice, status, notes } = data;
+
+  if (!accountId || !mongoose.Types.ObjectId.isValid(accountId)) {
+    throw createHttpError(400, 'Valid account ID is required');
+  }
+
+  const account = await IpoAccount.findOne({ _id: accountId, userId });
+  if (!account) {
+    throw createHttpError(404, 'Account not found');
+  }
+
+  const qty = Number(quantity);
+  const buy = Number(buyPrice);
+  const curr = Number(currentPrice ?? buyPrice);
+
+  if (!stockName || typeof stockName !== 'string' || !stockName.trim()) {
+    throw createHttpError(400, 'Stock name is required');
+  }
+  if (!Number.isFinite(qty) || qty < 1) {
+    throw createHttpError(400, 'Quantity must be at least 1');
+  }
+  if (!Number.isFinite(buy) || buy < 0) {
+    throw createHttpError(400, 'Buy price must be 0 or greater');
+  }
+  if (!Number.isFinite(curr) || curr < 0) {
+    throw createHttpError(400, 'Current price must be 0 or greater');
+  }
+
+  const holding = await StockHolding.create({
+    userId,
+    accountId,
+    stockName: stockName.trim(),
+    quantity: qty,
+    buyPrice: buy,
+    currentPrice: curr,
+    investedAmount: qty * buy,
+    currentValue: qty * curr,
+    status: status === 'sold' ? 'sold' : 'holding',
+    notes: typeof notes === 'string' ? notes.trim() : ''
+  });
+
+  return holding;
+};
+
+export const updateStockHolding = async (userId, holdingId, updates) => {
+  if (!mongoose.Types.ObjectId.isValid(holdingId)) {
+    throw createHttpError(400, 'Invalid holding ID');
+  }
+
+  const existing = await StockHolding.findOne({ _id: holdingId, userId });
+  if (!existing) {
+    throw createHttpError(404, 'Stock holding not found');
+  }
+
+  if (updates.stockName !== undefined) {
+    if (typeof updates.stockName !== 'string' || !updates.stockName.trim()) {
+      throw createHttpError(400, 'Stock name cannot be empty');
+    }
+    existing.stockName = updates.stockName.trim();
+  }
+  if (updates.quantity !== undefined) {
+    const qty = Number(updates.quantity);
+    if (!Number.isFinite(qty) || qty < 1) {
+      throw createHttpError(400, 'Quantity must be at least 1');
+    }
+    existing.quantity = qty;
+  }
+  if (updates.buyPrice !== undefined) {
+    const buy = Number(updates.buyPrice);
+    if (!Number.isFinite(buy) || buy < 0) {
+      throw createHttpError(400, 'Buy price must be 0 or greater');
+    }
+    existing.buyPrice = buy;
+  }
+  if (updates.currentPrice !== undefined) {
+    const curr = Number(updates.currentPrice);
+    if (!Number.isFinite(curr) || curr < 0) {
+      throw createHttpError(400, 'Current price must be 0 or greater');
+    }
+    existing.currentPrice = curr;
+  }
+  if (updates.status !== undefined) {
+    existing.status = updates.status === 'sold' ? 'sold' : 'holding';
+  }
+  if (updates.notes !== undefined) {
+    existing.notes = String(updates.notes).trim();
+  }
+
+  existing.investedAmount = existing.quantity * existing.buyPrice;
+  existing.currentValue = existing.quantity * existing.currentPrice;
+
+  return await existing.save();
+};
+
+export const deleteStockHolding = async (userId, holdingId) => {
+  if (!mongoose.Types.ObjectId.isValid(holdingId)) {
+    throw createHttpError(400, 'Invalid holding ID');
+  }
+  return await StockHolding.findOneAndDelete({ _id: holdingId, userId });
+};
+
+/**
+ * Withdraws or adds money on an account for a stock trade (companyName, shares, price)
+ * and updates both the account balance and the account's stock holdings.
+ */
+export const recordStockTransaction = async (userId, payload) => {
+  const { accountId, action, companyName, shares, price } = payload;
+
+  if (!accountId || !mongoose.Types.ObjectId.isValid(accountId)) {
+    throw createHttpError(400, 'Valid account is required');
+  }
+  if (action !== 'withdraw' && action !== 'add') {
+    throw createHttpError(400, 'Action must be either withdraw or add');
+  }
+  if (!companyName || typeof companyName !== 'string' || !companyName.trim()) {
+    throw createHttpError(400, 'Company name is required');
+  }
+
+  const qty = Number(shares);
+  const unitPrice = Number(price);
+  if (!Number.isFinite(qty) || qty < 1) {
+    throw createHttpError(400, 'Shares must be at least 1');
+  }
+  if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
+    throw createHttpError(400, 'Price must be a positive number');
+  }
+
+  const account = await IpoAccount.findOne({ _id: accountId, userId });
+  if (!account) {
+    throw createHttpError(404, 'Account not found');
+  }
+
+  const trimmedCompany = companyName.trim();
+  const escapedName = trimmedCompany.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const totalAmount = qty * unitPrice;
+  const warnings = [];
+
+  const existingHolding = await StockHolding.findOne({
+    userId,
+    accountId,
+    status: 'holding',
+    stockName: { $regex: new RegExp(`^${escapedName}$`, 'i') }
+  }).sort({ createdAt: -1 });
+
+  if (action === 'add') {
+    account.balance = account.balance + totalAmount;
+    await account.save();
+
+    let holding;
+    if (existingHolding) {
+      const newQty = existingHolding.quantity + qty;
+      const newInvested = existingHolding.investedAmount + totalAmount;
+      existingHolding.quantity = newQty;
+      existingHolding.investedAmount = newInvested;
+      existingHolding.buyPrice = newQty > 0 ? newInvested / newQty : unitPrice;
+      existingHolding.currentPrice = unitPrice;
+      existingHolding.currentValue = newQty * unitPrice;
+      existingHolding.notes = 'Added to account';
+      holding = await existingHolding.save();
+    } else {
+      holding = await StockHolding.create({
+        userId,
+        accountId,
+        stockName: trimmedCompany,
+        quantity: qty,
+        buyPrice: unitPrice,
+        currentPrice: unitPrice,
+        investedAmount: totalAmount,
+        currentValue: totalAmount,
+        status: 'holding',
+        notes: 'Added to account'
+      });
+    }
+
+    return { account, holding, totalAmount, action, warnings };
+  }
+
+  // action === 'withdraw': remove shares from stock account, credit amount to account & log Credit expense
+  account.balance = account.balance + totalAmount;
+  await account.save();
+
+  let holding = null;
+  if (existingHolding) {
+    if (existingHolding.quantity > qty) {
+      const remainingQty = existingHolding.quantity - qty;
+      const withdrawnInvested = qty * existingHolding.buyPrice;
+      existingHolding.quantity = remainingQty;
+      existingHolding.investedAmount = Math.max(0, existingHolding.investedAmount - withdrawnInvested);
+      existingHolding.currentPrice = unitPrice;
+      existingHolding.currentValue = remainingQty * unitPrice;
+      existingHolding.notes = 'Partial withdrawal';
+      holding = await existingHolding.save();
+
+      await StockHolding.create({
+        userId,
+        accountId,
+        stockName: existingHolding.stockName,
+        quantity: qty,
+        buyPrice: existingHolding.buyPrice,
+        currentPrice: unitPrice,
+        sellPrice: unitPrice,
+        investedAmount: withdrawnInvested,
+        currentValue: totalAmount,
+        status: 'sold',
+        isWithdrawn: true,
+        withdrawnDate: new Date(),
+        notes: 'Withdrawn from account'
+      });
+    } else {
+      existingHolding.currentPrice = unitPrice;
+      existingHolding.sellPrice = unitPrice;
+      existingHolding.currentValue = existingHolding.quantity * unitPrice;
+      existingHolding.status = 'sold';
+      existingHolding.isWithdrawn = true;
+      existingHolding.withdrawnDate = new Date();
+      existingHolding.notes = 'Withdrawn from account';
+      await existingHolding.save();
+    }
+  } else {
+    await StockHolding.create({
+      userId,
+      accountId,
+      stockName: trimmedCompany,
+      quantity: qty,
+      buyPrice: 0,
+      currentPrice: unitPrice,
+      sellPrice: unitPrice,
+      investedAmount: 0,
+      currentValue: totalAmount,
+      status: 'sold',
+      isWithdrawn: true,
+      withdrawnDate: new Date(),
+      notes: 'Withdrawn from account'
+    });
+  }
+
+  const creditExpense = await Expense.create({
+    userId,
+    title: `${trimmedCompany} (Stock Withdrawal)`,
+    category: 'Stock Market',
+    amount: totalAmount,
+    currency: 'INR',
+    type: 'Credit',
+    ipoAccountId: account._id,
+    expenseDateTime: new Date(),
+    source: 'manual',
+    description: `Withdrew ${qty} share${qty > 1 ? 's' : ''} @ ₹${unitPrice} into ${account.nickname}`
+  });
+
+  return { account, holding, expense: creditExpense, totalAmount, action, warnings };
+};
+
