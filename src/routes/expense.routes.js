@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { createFromVoice, parseFromVoice, createBulk, getByDate, getSummary, getCategoryBreakdown, getRecent, getCurrentMonth, getCurrentWeek } from '../controllers/expense.controller.js';
+import { createFromVoice, parseFromVoice, createBulk, updateExpense, deleteExpense, getByDate, getSummary, getCategoryBreakdown, getRecent, getCurrentMonth, getCurrentWeek } from '../controllers/expense.controller.js';
 import { protect } from '../middlewares/auth.middleware.js';
 
 const router = Router();
@@ -25,5 +25,9 @@ router.get('/category-breakdown', protect, getCategoryBreakdown);
 router.get('/recent', protect, getRecent);
 router.get('/current-month', protect, getCurrentMonth);
 router.get('/current-week', protect, getCurrentWeek);
+
+router.put('/:id', protect, updateExpense);
+router.patch('/:id', protect, updateExpense);
+router.delete('/:id', protect, deleteExpense);
 
 export default router;

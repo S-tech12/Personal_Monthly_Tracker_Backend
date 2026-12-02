@@ -1,4 +1,4 @@
-import { createExpenseFromVoice, parseExpensesFromVoice, createExpenses, getExpensesByDate, getExpenseSummary, getCategoryBreakdown as getCategoryBreakdownService, getRecentExpenses, getCurrentMonthExpenses, getCurrentWeekExpenses } from '../services/expense.service.js';
+import { createExpenseFromVoice, parseExpensesFromVoice, createExpenses, updateExpenseById, deleteExpenseById, getExpensesByDate, getExpenseSummary, getCategoryBreakdown as getCategoryBreakdownService, getRecentExpenses, getCurrentMonthExpenses, getCurrentWeekExpenses } from '../services/expense.service.js';
 
 
 // this function is used to create and store the expenses into the database..
@@ -34,7 +34,7 @@ export const createFromVoice = async (req, res, next) => {
     }
 
     // this function is responsible to create the expenses and store in the database this is the main function
-    const transactions = await createExpenseFromVoice(req.user._id, transcript);
+    const transactions = await createExpenseFromVoice(req.user._id, transcript, req.body.ipoAccountId || null);
     const expenses = transactions.filter(transaction => transaction.type !== 'Credit');
     const incomes = transactions.filter(transaction => transaction.type === 'Credit');
 
@@ -84,8 +84,38 @@ export const createBulk = async (req, res, next) => {
     if (!Array.isArray(expenses) || expenses.length === 0) {
       return res.status(400).json({ success: false, message: 'At least one expense is required' });
     }
-    const savedExpenses = await createExpenses(req.user._id, expenses, 'manual');
-    return res.status(201).json({ success: true, message: `${savedExpenses.length} expenses added successfully`, data: { expenses: savedExpenses } });
+    const { expenses: savedExpenses, warnings } = await createExpenses(req.user._id, expenses, 'manual');
+    return res.status(201).json({
+      success: true,
+      message: `${savedExpenses.length} expenses added successfully`,
+      data: { expenses: savedExpenses, ...(warnings.length > 0 ? { warnings } : {}) }
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const updateExpense = async (req, res, next) => {
+  try {
+    const { expense, warnings } = await updateExpenseById(req.user._id, req.params.id, req.body);
+    return res.status(200).json({
+      success: true,
+      message: 'Transaction updated successfully',
+      data: { expense, ...(warnings.length > 0 ? { warnings } : {}) }
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const deleteExpense = async (req, res, next) => {
+  try {
+    const { warnings } = await deleteExpenseById(req.user._id, req.params.id);
+    return res.status(200).json({
+      success: true,
+      message: 'Transaction deleted successfully',
+      data: warnings.length > 0 ? { warnings } : null
+    });
   } catch (error) {
     next(error);
   }

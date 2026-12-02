@@ -1,9 +1,14 @@
 import * as reportService from '../services/report.service.js';
+import { generateAndSendCrDrReport } from '../services/crDrReport.service.js';
 
 export const sendCurrentMonthReport = async (req, res, next) => {
   try {
-    await reportService.sendCurrentMonthReport(req.user._id);
-    return res.status(200).json({ success: true, message: "Report sent to your email" });
+    const result = await reportService.sendCurrentMonthReport(req.user._id, req.body || {});
+    return res.status(200).json({
+      success: true,
+      message: result?.periodLabel ? `${result.periodLabel} sent to your email` : 'Report sent to your email',
+      data: result
+    });
   } catch (error) {
     next(error);
   }
@@ -38,6 +43,20 @@ export const sendVoiceRequestedReport = async (req, res, next) => {
       success: true, 
       message: `Report for ${periodLabel} sent to your email`, 
       data: { periodLabel } 
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const sendCrDrReport = async (req, res, next) => {
+  try {
+    const { accountId } = req.body || {};
+    const result = await generateAndSendCrDrReport(req.user._id, accountId);
+    return res.status(200).json({
+      success: true,
+      message: `Cr/Dr Report for ${result.accountNickname} sent to ${result.email}`,
+      data: result
     });
   } catch (error) {
     next(error);

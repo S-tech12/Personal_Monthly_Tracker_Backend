@@ -1,63 +1,368 @@
+import mongoose from 'mongoose';
 import Expense from '../models/Expense.model.js';
+import IpoAccount from '../models/IpoAccount.model.js';
 import { parseExpenseFromText } from './gemini.service.js';
 import dayjs from 'dayjs';
 
 import User from '../models/User.model.js';
 import { familyService } from './family.service.js';
 
-export const createExpenseFromVoice = async (userId, transcript) => {
+const createHttpError = (statusCode, message, data = null) => {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  if (data) err.data = data;
+  return err;
+};
 
-  // first it will fetch the user from the database based on the userId
+const isReplicaSetUnsupportedError = (err) => {
+  const msg = `${err?.message || ''} ${err?.originalError?.message || ''}`;
+  return (
+    err?.code === 20 ||
+    err?.originalError?.code === 20 ||
+    /Transaction numbers are only allowed on a replica set|does not support retryable writes/i.test(msg)
+  );
+};
+
+/**
+ * Executes `work(session, registerRollback)` inside a MongoDB session transaction
+ * when supported (replica set / mongos). On a standalone MongoDB server without
+ * replica set support, falls back to executing compensating rollback handlers
+ * in reverse order if any step fails.
+ */
+const runAtomically = async (work) => {
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      result = await work(session, () => {});
+    });
+    return result;
+  } catch (err) {
+    if (!isReplicaSetUnsupportedError(err)) {
+      throw err;
+    }
+    const rollbacks = [];
+    const registerRollback = (fn) => rollbacks.push(fn);
+    try {
+      return await work(null, registerRollback);
+    } catch (innerErr) {
+      for (let i = rollbacks.length - 1; i >= 0; i -= 1) {
+        try {
+          await rollbacks[i]();
+        } catch (rollbackErr) {
+          console.error('[Rollback Error]:', rollbackErr.message);
+        }
+      }
+      throw innerErr;
+    }
+  } finally {
+    await session.endSession();
+  }
+};
+
+const normalizeOptionalAccountId = (rawId) => {
+  if (rawId === undefined || rawId === null || rawId === '') return null;
+  if (typeof rawId !== 'string' || !mongoose.Types.ObjectId.isValid(rawId)) {
+    throw createHttpError(400, 'Invalid IPO account ID');
+  }
+  return rawId;
+};
+
+const validateExpenseItem = (item) => {
+  if (!item || typeof item !== 'object') {
+    throw createHttpError(400, 'Each transaction must be an object');
+  }
+  const title = typeof item.title === 'string' ? item.title.trim() : '';
+  if (!title) {
+    throw createHttpError(400, 'Transaction description/title is required');
+  }
+  const category = typeof item.category === 'string' ? item.category.trim() : '';
+  if (!category) {
+    throw createHttpError(400, 'Transaction category is required');
+  }
+  const amount = Number(item.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw createHttpError(400, 'Amount must be a positive number');
+  }
+  const type = item.type || 'Debit';
+  if (type !== 'Debit' && type !== 'Credit') {
+    throw createHttpError(400, 'Transaction type must be either Debit or Credit');
+  }
+  const ipoAccountId = normalizeOptionalAccountId(item.ipoAccountId);
+  return {
+    title,
+    category,
+    amount,
+    currency: item.currency || 'INR',
+    type,
+    description: item.description,
+    person: item.person || null,
+    transactionDate: item.date || item.transactionDate || null,
+    ipoAccountId
+  };
+};
+
+const computeBalanceDelta = (type, amount) => (type === 'Credit' ? amount : -amount);
+
+const applyAccountDelta = (account, delta, warnings) => {
+  const nextBalance = account.balance + delta;
+  if (nextBalance < 0) {
+    account.balance = 0;
+    warnings.push(
+      `Account "${account.nickname}" balance was clamped to 0 because the debit exceeded the available balance.`
+    );
+  } else {
+    account.balance = nextBalance;
+  }
+};
+
+const fetchOwnedAccount = async (userId, accountId, session) => {
+  const query = IpoAccount.findOne({ _id: accountId, userId });
+  if (session) query.session(session);
+  const account = await query;
+  if (!account) {
+    throw createHttpError(404, 'IPO account not found or does not belong to the user');
+  }
+  return account;
+};
+
+export const createExpenseFromVoice = async (userId, transcript, ipoAccountId = null) => {
   const user = await User.findById(userId);
   if (!user) {
-    throw new Error('User not found');
+    throw createHttpError(404, 'User not found');
   }
 
-  // Use Gemini AI to parse the transcript into structured expense data (array) that mean it will passed to the gemini API and then it will return the structured json format
   const parsedExpenses = await parseExpenseFromText(transcript, user.defaultCurrency);
-  
-  // now twe have created the one date object which is used in every expenses.
-  const expenseDateTime = new Date(); // Same timestamp for all items
+  const normalizedAccountId = normalizeOptionalAccountId(ipoAccountId);
 
-  // Create an array of expense documents
-  const expensesToInsert = parsedExpenses.map(parsedData => ({
+  const { expenses } = await createExpenses(
     userId,
-    title: parsedData.title,
-    category: parsedData.category,
-    amount: parsedData.amount,
-    currency: parsedData.currency,
-    type: parsedData.type || 'Debit',
-    person: parsedData.person || null,
-    transactionDate: parsedData.date || null,
-    expenseDateTime,
-    source: 'voice'
-  }));
-
-  // and yes here all the expenses added into the database.
-  const expenses = await Expense.insertMany(expensesToInsert);
+    parsedExpenses.map((parsedData) => ({
+      ...parsedData,
+      ipoAccountId: normalizedAccountId
+    })),
+    'voice'
+  );
   return expenses;
 };
 
 export const parseExpensesFromVoice = async (userId, transcript) => {
   const user = await User.findById(userId);
-  if (!user) throw new Error('User not found');
+  if (!user) throw createHttpError(404, 'User not found');
   return parseExpenseFromText(transcript, user.defaultCurrency);
 };
 
-export const createExpenses = async (userId, expenses, source = 'voice') => {
+export const createExpenses = async (userId, expenses, source = 'voice', options = {}) => {
+  if (!Array.isArray(expenses) || expenses.length === 0) {
+    throw createHttpError(400, 'At least one transaction is required');
+  }
+
+  const validatedItems = expenses.map(validateExpenseItem);
   const expenseDateTime = new Date();
-  return Expense.insertMany(expenses.map(expense => ({
-    userId,
-    title: expense.title,
-    category: expense.category,
-    amount: expense.amount,
-    currency: expense.currency,
-    type: expense.type || 'Debit',
-    person: expense.person || null,
-    transactionDate: expense.date || null,
-    expenseDateTime,
-    source
-  })));
+
+  return runAtomically(async (session, registerRollback) => {
+    const warnings = [];
+    const accountMap = new Map();
+
+    for (const item of validatedItems) {
+      if (item.ipoAccountId && !accountMap.has(item.ipoAccountId)) {
+        const account = await fetchOwnedAccount(userId, item.ipoAccountId, session);
+        accountMap.set(item.ipoAccountId, {
+          account,
+          initialBalance: account.balance
+        });
+      }
+    }
+
+    const docsToInsert = validatedItems.map((item) => ({
+      userId,
+      title: item.title,
+      category: item.category,
+      amount: item.amount,
+      currency: item.currency,
+      type: item.type,
+      description: item.description,
+      person: item.person,
+      transactionDate: item.transactionDate,
+      ipoAccountId: item.ipoAccountId,
+      expenseDateTime,
+      source
+    }));
+
+    const savedExpenses = await Expense.insertMany(
+      docsToInsert,
+      session ? { session } : {}
+    );
+
+    registerRollback(async () => {
+      const ids = savedExpenses.map((doc) => doc._id);
+      await Expense.deleteMany({ _id: { $in: ids }, userId });
+    });
+
+    if (typeof options.afterExpenseSaveHook === 'function') {
+      await options.afterExpenseSaveHook(savedExpenses);
+    }
+
+    for (const item of validatedItems) {
+      if (item.ipoAccountId) {
+        const entry = accountMap.get(item.ipoAccountId);
+        const delta = computeBalanceDelta(item.type, item.amount);
+        applyAccountDelta(entry.account, delta, warnings);
+      }
+    }
+
+    for (const entry of accountMap.values()) {
+      const { account, initialBalance } = entry;
+      registerRollback(async () => {
+        await IpoAccount.updateOne(
+          { _id: account._id, userId },
+          { $set: { balance: initialBalance } }
+        );
+      });
+      await account.save(session ? { session } : {});
+    }
+
+    return { expenses: savedExpenses, warnings };
+  });
+};
+
+export const updateExpenseById = async (userId, expenseId, updates = {}) => {
+  if (!mongoose.Types.ObjectId.isValid(expenseId)) {
+    throw createHttpError(400, 'Invalid transaction ID');
+  }
+
+  if (updates.amount !== undefined) {
+    const amt = Number(updates.amount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      throw createHttpError(400, 'Amount must be a positive number');
+    }
+  }
+  if (updates.type !== undefined && updates.type !== 'Debit' && updates.type !== 'Credit') {
+    throw createHttpError(400, 'Transaction type must be either Debit or Credit');
+  }
+  if (updates.title !== undefined && (typeof updates.title !== 'string' || !updates.title.trim())) {
+    throw createHttpError(400, 'Transaction description/title cannot be empty');
+  }
+  if (updates.category !== undefined && (typeof updates.category !== 'string' || !updates.category.trim())) {
+    throw createHttpError(400, 'Transaction category cannot be empty');
+  }
+
+  const hasAccountUpdate = Object.prototype.hasOwnProperty.call(updates, 'ipoAccountId');
+  const requestedAccountId = hasAccountUpdate ? normalizeOptionalAccountId(updates.ipoAccountId) : undefined;
+
+  return runAtomically(async (session, registerRollback) => {
+    const warnings = [];
+    const existingQuery = Expense.findOne({ _id: expenseId, userId });
+    if (session) existingQuery.session(session);
+    const existing = await existingQuery;
+
+    if (!existing) {
+      throw createHttpError(404, 'Transaction not found');
+    }
+
+    const oldSnapshot = existing.toObject();
+    const oldAccountId = existing.ipoAccountId ? String(existing.ipoAccountId) : null;
+    const oldType = existing.type || 'Debit';
+    const oldAmount = existing.amount;
+
+    const newAccountId = hasAccountUpdate ? requestedAccountId : oldAccountId;
+    const newType = updates.type ?? oldType;
+    const newAmount = updates.amount !== undefined ? Number(updates.amount) : oldAmount;
+
+    const accountMap = new Map();
+    if (oldAccountId) {
+      const oldAcc = await fetchOwnedAccount(userId, oldAccountId, session);
+      accountMap.set(oldAccountId, { account: oldAcc, initialBalance: oldAcc.balance });
+    }
+    if (newAccountId && !accountMap.has(newAccountId)) {
+      const newAcc = await fetchOwnedAccount(userId, newAccountId, session);
+      accountMap.set(newAccountId, { account: newAcc, initialBalance: newAcc.balance });
+    }
+
+    // 1. Reverse old effect on old account
+    if (oldAccountId) {
+      const oldEntry = accountMap.get(oldAccountId);
+      const reverseDelta = -computeBalanceDelta(oldType, oldAmount);
+      applyAccountDelta(oldEntry.account, reverseDelta, warnings);
+    }
+
+    // 2. Apply new effect on new account
+    if (newAccountId) {
+      const newEntry = accountMap.get(newAccountId);
+      const newDelta = computeBalanceDelta(newType, newAmount);
+      applyAccountDelta(newEntry.account, newDelta, warnings);
+    }
+
+    // 3. Persist updated account(s)
+    for (const entry of accountMap.values()) {
+      const { account, initialBalance } = entry;
+      registerRollback(async () => {
+        await IpoAccount.updateOne(
+          { _id: account._id, userId },
+          { $set: { balance: initialBalance } }
+        );
+      });
+      await account.save(session ? { session } : {});
+    }
+
+    // 4. Update expense fields
+    if (updates.title !== undefined) existing.title = updates.title.trim();
+    if (updates.category !== undefined) existing.category = updates.category.trim();
+    if (updates.amount !== undefined) existing.amount = newAmount;
+    if (updates.currency !== undefined) existing.currency = updates.currency;
+    if (updates.type !== undefined) existing.type = newType;
+    if (updates.description !== undefined) existing.description = updates.description;
+    if (updates.person !== undefined) existing.person = updates.person;
+    if (updates.date !== undefined) existing.transactionDate = updates.date;
+    if (hasAccountUpdate) existing.ipoAccountId = newAccountId;
+
+    registerRollback(async () => {
+      await Expense.updateOne({ _id: existing._id, userId }, { $set: oldSnapshot });
+    });
+    const updatedExpense = await existing.save(session ? { session } : {});
+
+    return { expense: updatedExpense, warnings };
+  });
+};
+
+export const deleteExpenseById = async (userId, expenseId) => {
+  if (!mongoose.Types.ObjectId.isValid(expenseId)) {
+    throw createHttpError(400, 'Invalid transaction ID');
+  }
+
+  return runAtomically(async (session, registerRollback) => {
+    const warnings = [];
+    const existingQuery = Expense.findOne({ _id: expenseId, userId });
+    if (session) existingQuery.session(session);
+    const existing = await existingQuery;
+
+    if (!existing) {
+      throw createHttpError(404, 'Transaction not found');
+    }
+
+    const oldSnapshot = existing.toObject();
+    if (existing.ipoAccountId) {
+      const account = await fetchOwnedAccount(userId, String(existing.ipoAccountId), session);
+      const initialBalance = account.balance;
+      const reverseDelta = -computeBalanceDelta(existing.type || 'Debit', existing.amount);
+      applyAccountDelta(account, reverseDelta, warnings);
+
+      registerRollback(async () => {
+        await IpoAccount.updateOne(
+          { _id: account._id, userId },
+          { $set: { balance: initialBalance } }
+        );
+      });
+      await account.save(session ? { session } : {});
+    }
+
+    registerRollback(async () => {
+      await Expense.create([oldSnapshot]);
+    });
+    await Expense.deleteOne({ _id: existing._id, userId }, session ? { session } : {});
+
+    return { deleted: true, warnings };
+  });
 };
 
 export const getExpensesByDate = async (userId, dateString) => {
