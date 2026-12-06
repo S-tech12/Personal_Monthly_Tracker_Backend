@@ -4,7 +4,8 @@ import {
   getAccounts,
   getAccount,
   updateAccount,
-  deleteAccount
+  deleteAccount,
+  verifyAccount
 } from '../controllers/ipoAccount.controller.js';
 import {
   createUpcomingIpo,
@@ -54,6 +55,7 @@ router.get('/accounts', protect, getAccounts);
 router.get('/accounts/:id', protect, getAccount);
 router.put('/accounts/:id', protect, updateAccount);
 router.delete('/accounts/:id', protect, deleteAccount);
+router.post('/accounts/:id/verify', protect, verifyAccount);
 
 // Upcoming IPOs CRUD
 router.post('/upcoming', protect, createUpcomingIpo);
