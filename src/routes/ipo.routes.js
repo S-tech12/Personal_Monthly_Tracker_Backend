@@ -35,6 +35,15 @@ import {
   getCurrentWeekReturns,
   getHistoryReturns
 } from '../controllers/dailyReturn.controller.js';
+import {
+  getMonthlyReport,
+  downloadMonthlyReportPdf,
+  emailMonthlyReport
+} from '../controllers/monthlyReport.controller.js';
+import {
+  getFinalStatement,
+  downloadFinalStatementPdf
+} from '../controllers/finalStatement.controller.js';
 import { protect } from '../middlewares/auth.middleware.js';
 
 const router = Router();
@@ -74,6 +83,15 @@ router.post('/daily-returns/today', protect, upsertTodayReturns);
 router.get('/daily-returns/today', protect, getTodayReturns);
 router.get('/daily-returns/current-week', protect, getCurrentWeekReturns);
 router.get('/daily-returns/history', protect, getHistoryReturns);
+
+// Monthly Report
+router.get('/monthly-report', protect, getMonthlyReport);
+router.get('/monthly-report/pdf', protect, downloadMonthlyReportPdf);
+router.post('/monthly-report/email', protect, emailMonthlyReport);
+
+// Final Statement of Account
+router.get('/final-statement', protect, getFinalStatement);
+router.get('/final-statement/pdf', protect, downloadFinalStatementPdf);
 
 export default router;
 

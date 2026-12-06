@@ -27,7 +27,7 @@ const computeTotals = (holdings) => {
 export const getStockAccountsSummary = async (userId) => {
   const [accounts, holdings] = await Promise.all([
     IpoAccount.find({ userId }).sort({ createdAt: -1 }).lean(),
-    StockHolding.find({ userId, status: 'holding' }).sort({ createdAt: -1 }).lean()
+    StockHolding.find({ userId, status: 'holding' }).sort({ purchaseDate: -1, createdAt: -1 }).lean()
   ]);
 
   return accounts.map((acc) => {
@@ -63,7 +63,7 @@ export const getStockAccountDetail = async (userId, accountId) => {
   }
 
   const holdings = await StockHolding.find({ userId, accountId, status: 'holding' })
-    .sort({ createdAt: -1 })
+    .sort({ purchaseDate: -1, createdAt: -1 })
     .lean();
 
   const metrics = computeTotals(holdings);
@@ -85,7 +85,7 @@ export const getStockAccountDetail = async (userId, accountId) => {
 };
 
 export const createStockHolding = async (userId, data) => {
-  const { accountId, stockName, quantity, buyPrice, currentPrice, status, notes } = data;
+  const { accountId, stockName, quantity, buyPrice, currentPrice, status, notes, date, purchaseDate } = data;
 
   if (!accountId || !mongoose.Types.ObjectId.isValid(accountId)) {
     throw createHttpError(400, 'Valid account ID is required');
@@ -113,6 +113,15 @@ export const createStockHolding = async (userId, data) => {
     throw createHttpError(400, 'Current price must be 0 or greater');
   }
 
+  const rawDate = date || purchaseDate;
+  let parsedDate = new Date();
+  if (rawDate) {
+    parsedDate = new Date(rawDate);
+    if (Number.isNaN(parsedDate.getTime())) {
+      throw createHttpError(400, 'Valid date is required');
+    }
+  }
+
   const holding = await StockHolding.create({
     userId,
     accountId,
@@ -123,6 +132,7 @@ export const createStockHolding = async (userId, data) => {
     investedAmount: qty * buy,
     currentValue: qty * curr,
     status: status === 'sold' ? 'sold' : 'holding',
+    purchaseDate: parsedDate,
     notes: typeof notes === 'string' ? notes.trim() : ''
   });
 
@@ -172,6 +182,14 @@ export const updateStockHolding = async (userId, holdingId, updates) => {
   if (updates.notes !== undefined) {
     existing.notes = String(updates.notes).trim();
   }
+  const rawDate = updates.date ?? updates.purchaseDate;
+  if (rawDate !== undefined && rawDate !== '') {
+    const parsedDate = new Date(rawDate);
+    if (Number.isNaN(parsedDate.getTime())) {
+      throw createHttpError(400, 'Valid date is required');
+    }
+    existing.purchaseDate = parsedDate;
+  }
 
   existing.investedAmount = existing.quantity * existing.buyPrice;
   existing.currentValue = existing.quantity * existing.currentPrice;
@@ -191,7 +209,7 @@ export const deleteStockHolding = async (userId, holdingId) => {
  * and updates both the account balance and the account's stock holdings.
  */
 export const recordStockTransaction = async (userId, payload) => {
-  const { accountId, action, companyName, shares, price } = payload;
+  const { accountId, action, companyName, shares, price, date } = payload;
 
   if (!accountId || !mongoose.Types.ObjectId.isValid(accountId)) {
     throw createHttpError(400, 'Valid account is required');
@@ -221,6 +239,14 @@ export const recordStockTransaction = async (userId, payload) => {
   const escapedName = trimmedCompany.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const totalAmount = qty * unitPrice;
   const warnings = [];
+
+  let txDate = new Date();
+  if (date) {
+    txDate = new Date(date);
+    if (Number.isNaN(txDate.getTime())) {
+      throw createHttpError(400, 'Valid date is required');
+    }
+  }
 
   const existingHolding = await StockHolding.findOne({
     userId,
@@ -255,6 +281,7 @@ export const recordStockTransaction = async (userId, payload) => {
         investedAmount: totalAmount,
         currentValue: totalAmount,
         status: 'holding',
+        purchaseDate: txDate,
         notes: 'Added to account'
       });
     }
@@ -290,7 +317,8 @@ export const recordStockTransaction = async (userId, payload) => {
         currentValue: totalAmount,
         status: 'sold',
         isWithdrawn: true,
-        withdrawnDate: new Date(),
+        purchaseDate: existingHolding.purchaseDate || existingHolding.createdAt || txDate,
+        withdrawnDate: txDate,
         notes: 'Withdrawn from account'
       });
     } else {
@@ -299,7 +327,7 @@ export const recordStockTransaction = async (userId, payload) => {
       existingHolding.currentValue = existingHolding.quantity * unitPrice;
       existingHolding.status = 'sold';
       existingHolding.isWithdrawn = true;
-      existingHolding.withdrawnDate = new Date();
+      existingHolding.withdrawnDate = txDate;
       existingHolding.notes = 'Withdrawn from account';
       await existingHolding.save();
     }
@@ -316,7 +344,8 @@ export const recordStockTransaction = async (userId, payload) => {
       currentValue: totalAmount,
       status: 'sold',
       isWithdrawn: true,
-      withdrawnDate: new Date(),
+      purchaseDate: txDate,
+      withdrawnDate: txDate,
       notes: 'Withdrawn from account'
     });
   }

@@ -28,6 +28,7 @@ export const getExpensesGroupedByDay = async (targetUserIds, startDate, endDate)
       // first it will match the document that is the userId in the document is in the array which comes from the parameter and then also the expenseDate is greater then startDate and less then endDate then it will take it
       $match: {
         userId: { $in: targetUserIds },
+        isWithdrawal: { $ne: true },
         expenseDateTime: { $gte: startDate, $lte: endDate }
       }
     },
@@ -90,6 +91,7 @@ export const getPerPersonTotals = async (targetUserIds, startDate, endDate) => {
       // first it will match the document that is the userId in the document is in the array which comes from the parameter and then also the expenseDate is greater then startDate and less then endDate then it will take it
       $match: {
         userId: { $in: targetUserIds },
+        isWithdrawal: { $ne: true },
         expenseDateTime: { $gte: startDate, $lte: endDate }
       }
     },

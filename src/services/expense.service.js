@@ -1,6 +1,8 @@
 import mongoose from 'mongoose';
 import Expense from '../models/Expense.model.js';
 import IpoAccount from '../models/IpoAccount.model.js';
+import WithdrawalReturn from '../models/WithdrawalReturn.model.js';
+import { enrichWithdrawalsWithReturns } from './withdrawalReturn.service.js';
 import { parseExpenseFromText } from './gemini.service.js';
 import dayjs from 'dayjs';
 
@@ -60,6 +62,37 @@ const runAtomically = async (work) => {
   }
 };
 
+const getTodayIstDateString = (now = new Date()) => {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(now);
+};
+
+const resolveEntryDateTime = (rawDate) => {
+  const todayIst = getTodayIstDateString();
+  if (!rawDate) {
+    return { expenseDateTime: new Date(), transactionDate: todayIst };
+  }
+  if (typeof rawDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(rawDate.trim())) {
+    throw createHttpError(400, 'Date must be in YYYY-MM-DD format');
+  }
+  const dateStr = rawDate.trim();
+  const parsed = new Date(`${dateStr}T12:00:00+05:30`);
+  if (Number.isNaN(parsed.getTime())) {
+    throw createHttpError(400, 'Invalid date provided');
+  }
+  // Policy: block future dates later than today (IST)
+  if (dateStr > todayIst) {
+    throw createHttpError(400, 'Future dates are not allowed. Please select today or an earlier date.');
+  }
+  // If today in IST, preserve current timestamp for intra-day ordering; otherwise anchor at noon IST on selected date
+  const expenseDateTime = dateStr === todayIst ? new Date() : parsed;
+  return { expenseDateTime, transactionDate: dateStr };
+};
+
 const normalizeOptionalAccountId = (rawId) => {
   if (rawId === undefined || rawId === null || rawId === '') return null;
   if (typeof rawId !== 'string' || !mongoose.Types.ObjectId.isValid(rawId)) {
@@ -68,7 +101,7 @@ const normalizeOptionalAccountId = (rawId) => {
   return rawId;
 };
 
-const validateExpenseItem = (item) => {
+const validateExpenseItem = (item, source = 'voice') => {
   if (!item || typeof item !== 'object') {
     throw createHttpError(400, 'Each transaction must be an object');
   }
@@ -88,7 +121,24 @@ const validateExpenseItem = (item) => {
   if (type !== 'Debit' && type !== 'Credit') {
     throw createHttpError(400, 'Transaction type must be either Debit or Credit');
   }
-  const ipoAccountId = normalizeOptionalAccountId(item.ipoAccountId);
+
+  let paymentMethod = item.paymentMethod;
+  let ipoAccountId = null;
+
+  if (item.ipoAccountId === 'cash' || paymentMethod === 'cash') {
+    paymentMethod = 'cash';
+    ipoAccountId = null;
+  } else {
+    ipoAccountId = normalizeOptionalAccountId(item.ipoAccountId);
+    if (ipoAccountId) {
+      paymentMethod = 'account';
+    } else if (source === 'manual') {
+      throw createHttpError(400, 'Please select Cash or a valid Account');
+    } else {
+      paymentMethod = 'cash';
+    }
+  }
+
   return {
     title,
     category,
@@ -98,7 +148,8 @@ const validateExpenseItem = (item) => {
     description: item.description,
     person: item.person || null,
     transactionDate: item.date || item.transactionDate || null,
-    ipoAccountId
+    ipoAccountId,
+    paymentMethod
   };
 };
 
@@ -157,7 +208,7 @@ export const createExpenses = async (userId, expenses, source = 'voice', options
     throw createHttpError(400, 'At least one transaction is required');
   }
 
-  const validatedItems = expenses.map(validateExpenseItem);
+  const validatedItems = expenses.map((item) => validateExpenseItem(item, source));
   const expenseDateTime = new Date();
 
   return runAtomically(async (session, registerRollback) => {
@@ -174,20 +225,26 @@ export const createExpenses = async (userId, expenses, source = 'voice', options
       }
     }
 
-    const docsToInsert = validatedItems.map((item) => ({
-      userId,
-      title: item.title,
-      category: item.category,
-      amount: item.amount,
-      currency: item.currency,
-      type: item.type,
-      description: item.description,
-      person: item.person,
-      transactionDate: item.transactionDate,
-      ipoAccountId: item.ipoAccountId,
-      expenseDateTime,
-      source
-    }));
+    const docsToInsert = validatedItems.map((item) => {
+      const { expenseDateTime: resolvedDt, transactionDate: resolvedTxDate } = resolveEntryDateTime(
+        item.transactionDate
+      );
+      return {
+        userId,
+        title: item.title,
+        category: item.category,
+        amount: item.amount,
+        currency: item.currency,
+        type: item.type,
+        description: item.description,
+        person: item.person,
+        transactionDate: resolvedTxDate,
+        ipoAccountId: item.ipoAccountId,
+        paymentMethod: item.paymentMethod,
+        expenseDateTime: resolvedDt,
+        source
+      };
+    });
 
     const savedExpenses = await Expense.insertMany(
       docsToInsert,
@@ -260,6 +317,20 @@ export const updateExpenseById = async (userId, expenseId, updates = {}) => {
       throw createHttpError(404, 'Transaction not found');
     }
 
+    if (existing.isWithdrawal) {
+      const hasReturns = await WithdrawalReturn.exists({
+        withdrawalId: existing._id,
+        user: userId,
+        isDeleted: { $ne: true }
+      });
+      if (hasReturns) {
+        throw createHttpError(
+          400,
+          'Cannot edit a withdrawal that has return adjustments. Delete the return adjustments first.'
+        );
+      }
+    }
+
     const oldSnapshot = existing.toObject();
     const oldAccountId = existing.ipoAccountId ? String(existing.ipoAccountId) : null;
     const oldType = existing.type || 'Debit';
@@ -313,7 +384,13 @@ export const updateExpenseById = async (userId, expenseId, updates = {}) => {
     if (updates.type !== undefined) existing.type = newType;
     if (updates.description !== undefined) existing.description = updates.description;
     if (updates.person !== undefined) existing.person = updates.person;
-    if (updates.date !== undefined) existing.transactionDate = updates.date;
+    if (updates.date !== undefined) {
+      const { expenseDateTime: resolvedDt, transactionDate: resolvedTxDate } = resolveEntryDateTime(
+        updates.date
+      );
+      existing.expenseDateTime = resolvedDt;
+      existing.transactionDate = resolvedTxDate;
+    }
     if (hasAccountUpdate) existing.ipoAccountId = newAccountId;
 
     registerRollback(async () => {
@@ -340,6 +417,20 @@ export const deleteExpenseById = async (userId, expenseId) => {
       throw createHttpError(404, 'Transaction not found');
     }
 
+    if (existing.isWithdrawal) {
+      const hasReturns = await WithdrawalReturn.exists({
+        withdrawalId: existing._id,
+        user: userId,
+        isDeleted: { $ne: true }
+      });
+      if (hasReturns) {
+        throw createHttpError(
+          400,
+          'Cannot edit a withdrawal that has return adjustments. Delete the return adjustments first.'
+        );
+      }
+    }
+
     const oldSnapshot = existing.toObject();
     if (existing.ipoAccountId) {
       const account = await fetchOwnedAccount(userId, String(existing.ipoAccountId), session);
@@ -362,6 +453,120 @@ export const deleteExpenseById = async (userId, expenseId) => {
     await Expense.deleteOne({ _id: existing._id, userId }, session ? { session } : {});
 
     return { deleted: true, warnings };
+  });
+};
+
+export const withdrawMoneyFromAccount = async (userId, payload = {}) => {
+  const { amount, accountId, purpose, description, date } = payload;
+
+  const numAmount = Number(amount);
+  if (!Number.isFinite(numAmount) || numAmount <= 0) {
+    throw createHttpError(400, 'Amount must be a positive number');
+  }
+  if (!accountId || typeof accountId !== 'string' || !mongoose.Types.ObjectId.isValid(accountId)) {
+    throw createHttpError(400, 'Please select a valid account');
+  }
+  const trimmedPurpose = typeof purpose === 'string' ? purpose.trim() : '';
+  if (!trimmedPurpose) {
+    throw createHttpError(400, 'Please select a purpose');
+  }
+  const trimmedDesc = typeof description === 'string' ? description.trim() : '';
+  if (!trimmedDesc) {
+    throw createHttpError(400, 'Description is required');
+  }
+  const { expenseDateTime: resolvedDt, transactionDate: resolvedTxDate } = resolveEntryDateTime(date);
+
+  const user = await User.findById(userId).lean();
+  const isCupboardPurpose = trimmedPurpose.toLowerCase() === 'cupboard';
+
+  return runAtomically(async (session, registerRollback) => {
+    const warnings = [];
+    const sourceAccount = await fetchOwnedAccount(userId, accountId, session);
+    const initialSourceBalance = sourceAccount.balance;
+
+    if (isCupboardPurpose && /^cupboard$/i.test(sourceAccount.nickname)) {
+      throw createHttpError(400, 'Source account cannot be Cupboard when withdrawing to Cupboard');
+    }
+
+    applyAccountDelta(sourceAccount, -numAmount, warnings);
+    registerRollback(async () => {
+      await IpoAccount.updateOne(
+        { _id: sourceAccount._id, userId },
+        { $set: { balance: initialSourceBalance } }
+      );
+    });
+    await sourceAccount.save(session ? { session } : {});
+
+    let cupboardAccount = null;
+    if (isCupboardPurpose) {
+      const existingQuery = IpoAccount.findOne({ userId, nickname: /^cupboard$/i });
+      if (session) existingQuery.session(session);
+      cupboardAccount = await existingQuery;
+
+      if (cupboardAccount) {
+        const initialCupboardBalance = cupboardAccount.balance;
+        cupboardAccount.balance = initialCupboardBalance + numAmount;
+        registerRollback(async () => {
+          await IpoAccount.updateOne(
+            { _id: cupboardAccount._id, userId },
+            { $set: { balance: initialCupboardBalance } }
+          );
+        });
+        await cupboardAccount.save(session ? { session } : {});
+      } else {
+        const created = await IpoAccount.create(
+          [
+            {
+              userId,
+              nickname: 'Cupboard',
+              brokerName: 'Home / Cash',
+              balance: numAmount,
+              lastVerifiedAt: new Date()
+            }
+          ],
+          session ? { session } : {}
+        );
+        cupboardAccount = created[0];
+        registerRollback(async () => {
+          await IpoAccount.deleteOne({ _id: cupboardAccount._id, userId });
+        });
+      }
+    }
+
+    const createdExpenses = await Expense.create(
+      [
+        {
+          userId,
+          title: trimmedDesc,
+          category: 'Other',
+          amount: numAmount,
+          currency: user?.defaultCurrency || 'INR',
+          type: 'Debit',
+          ipoAccountId: sourceAccount._id,
+          paymentMethod: 'account',
+          isWithdrawal: true,
+          purposeAccountId: cupboardAccount?._id || null,
+          withdrawalPurpose: trimmedPurpose,
+          description: `Withdraw (${trimmedPurpose})`,
+          transactionDate: resolvedTxDate,
+          expenseDateTime: resolvedDt,
+          source: 'manual'
+        }
+      ],
+      session ? { session } : {}
+    );
+    const savedExpense = createdExpenses[0];
+
+    registerRollback(async () => {
+      await Expense.deleteOne({ _id: savedExpense._id, userId });
+    });
+
+    return {
+      expense: savedExpense,
+      sourceAccount,
+      cupboardAccount,
+      warnings
+    };
   });
 };
 
@@ -393,13 +598,15 @@ export const getExpensesByDate = async (userId, dateString) => {
   .lean();
 
   
-  return expenses.map(exp => {
-    const { userId: addedBy, ...rest } = exp;
-    return {
-      ...rest,
-      addedBy: addedBy ? { id: addedBy._id, name: addedBy.name, profilePictureUrl: addedBy.profilePictureUrl } : null
-    };
-  });
+  return await enrichWithdrawalsWithReturns(
+    expenses.map(exp => {
+      const { userId: addedBy, ...rest } = exp;
+      return {
+        ...rest,
+        addedBy: addedBy ? { id: addedBy._id, name: addedBy.name, profilePictureUrl: addedBy.profilePictureUrl } : null
+      };
+    })
+  );
 };
 
 export const getExpenseSummary = async (userId) => {
@@ -425,7 +632,13 @@ export const getExpenseSummary = async (userId) => {
 
   const summarize = async (start, end) => {
     const rows = await Expense.aggregate([
-      { $match: { userId: { $in: visibleUserIds }, expenseDateTime: { $gte: start, $lte: end } } },
+      {
+        $match: {
+          userId: { $in: visibleUserIds },
+          isWithdrawal: { $ne: true },
+          expenseDateTime: { $gte: start, $lte: end }
+        }
+      },
       { $group: { _id: { currency: '$currency', type: '$type' }, total: { $sum: '$amount' } } },
       { $project: { _id: 0, currency: '$_id.currency', type: '$_id.type', total: 1 } }
     ]);
@@ -479,6 +692,7 @@ export const getCategoryBreakdown = async (userId) => {
       $match: {
         userId: { $in: visibleUserIds },
         type: { $ne: 'Credit' },
+        isWithdrawal: { $ne: true },
         expenseDateTime: { $gte: startOfMonth, $lte: endOfMonth }
       }
     },
@@ -522,13 +736,15 @@ export const getRecentExpenses = async (userId, limit = 10) => {
     .limit(limit)
     .lean();
     
-  return expenses.map(exp => {
-    const { userId: addedBy, ...rest } = exp;
-    return {
-      ...rest,
-      addedBy: addedBy ? { id: addedBy._id, name: addedBy.name, profilePictureUrl: addedBy.profilePictureUrl } : null
-    };
-  });
+  return await enrichWithdrawalsWithReturns(
+    expenses.map(exp => {
+      const { userId: addedBy, ...rest } = exp;
+      return {
+        ...rest,
+        addedBy: addedBy ? { id: addedBy._id, name: addedBy.name, profilePictureUrl: addedBy.profilePictureUrl } : null
+      };
+    })
+  );
 };
 
 export const getCurrentMonthExpenses = async (userId) => {
@@ -544,15 +760,17 @@ export const getCurrentMonthExpenses = async (userId) => {
     .sort({ expenseDateTime: -1 })
     .lean();
 
-  return expenses.map(expense => {
-    const { userId: addedBy, ...rest } = expense;
-    return {
-      ...rest,
-      addedBy: addedBy
-        ? { id: addedBy._id, name: addedBy.name, profilePictureUrl: addedBy.profilePictureUrl }
-        : null
-    };
-  });
+  return await enrichWithdrawalsWithReturns(
+    expenses.map(expense => {
+      const { userId: addedBy, ...rest } = expense;
+      return {
+        ...rest,
+        addedBy: addedBy
+          ? { id: addedBy._id, name: addedBy.name, profilePictureUrl: addedBy.profilePictureUrl }
+          : null
+      };
+    })
+  );
 };
 
 export const getCurrentWeekExpenses = async (userId) => {
@@ -568,13 +786,15 @@ export const getCurrentWeekExpenses = async (userId) => {
     .sort({ expenseDateTime: -1 })
     .lean();
 
-  return expenses.map(expense => {
-    const { userId: addedBy, ...rest } = expense;
-    return {
-      ...rest,
-      addedBy: addedBy
-        ? { id: addedBy._id, name: addedBy.name, profilePictureUrl: addedBy.profilePictureUrl }
-        : null
-    };
-  });
+  return await enrichWithdrawalsWithReturns(
+    expenses.map(expense => {
+      const { userId: addedBy, ...rest } = expense;
+      return {
+        ...rest,
+        addedBy: addedBy
+          ? { id: addedBy._id, name: addedBy.name, profilePictureUrl: addedBy.profilePictureUrl }
+          : null
+      };
+    })
+  );
 };

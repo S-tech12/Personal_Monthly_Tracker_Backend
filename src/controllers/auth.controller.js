@@ -111,16 +111,23 @@ export const login = async (req, res, next) => {
       return apiResponse(res, 400, 'Validation failed', errors);
     }
 
-    // now it call the loginUser service function adn it returns the token and user and then it will be used further..
-    const { token, user } = await authService.loginUser(req.body);
-    
-    // JWT_EXPIRES_IN is usually '1d', converting to 24h in ms for maxAge
-    const maxAge = 24 * 60 * 60 * 1000;
+    // Issue short-lived access token + 10-day httpOnly refresh token cookie
+    const { token, refreshToken, user } = await authService.loginUser(req.body);
+    const isProd = process.env.NODE_ENV === 'production';
+
     res.cookie('token', token, {
       httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
-      maxAge
+      secure: isProd,
+      sameSite: isProd ? 'none' : 'lax',
+      maxAge: authService.ACCESS_TOKEN_MAX_AGE_MS
+    });
+
+    res.cookie('refreshToken', refreshToken, {
+      httpOnly: true,
+      secure: isProd,
+      sameSite: isProd ? 'none' : 'lax',
+      maxAge: authService.REFRESH_TOKEN_MAX_AGE_MS,
+      path: '/api/auth'
     });
 
     return apiResponse(res, 200, 'Login successful', { user });
@@ -129,11 +136,50 @@ export const login = async (req, res, next) => {
   }
 };
 
-export const logout = (req, res) => {
+export const refresh = async (req, res, next) => {
+  try {
+    const rawRefreshToken = req.cookies?.refreshToken;
+    const { token, user } = await authService.refreshAccessToken(rawRefreshToken);
+    const isProd = process.env.NODE_ENV === 'production';
+
+    res.cookie('token', token, {
+      httpOnly: true,
+      secure: isProd,
+      sameSite: isProd ? 'none' : 'lax',
+      maxAge: authService.ACCESS_TOKEN_MAX_AGE_MS
+    });
+
+    return apiResponse(res, 200, 'Session refreshed', { user });
+  } catch (error) {
+    const isProd = process.env.NODE_ENV === 'production';
+    res.clearCookie('token', {
+      httpOnly: true,
+      secure: isProd,
+      sameSite: isProd ? 'none' : 'lax'
+    });
+    res.clearCookie('refreshToken', {
+      httpOnly: true,
+      secure: isProd,
+      sameSite: isProd ? 'none' : 'lax',
+      path: '/api/auth'
+    });
+    next(error);
+  }
+};
+
+export const logout = async (req, res) => {
+  const isProd = process.env.NODE_ENV === 'production';
+  await authService.revokeRefreshToken(req.cookies?.refreshToken).catch(() => {});
   res.clearCookie('token', {
     httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax'
+    secure: isProd,
+    sameSite: isProd ? 'none' : 'lax'
+  });
+  res.clearCookie('refreshToken', {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: isProd ? 'none' : 'lax',
+    path: '/api/auth'
   });
   return apiResponse(res, 200, 'Logged out successfully');
 };

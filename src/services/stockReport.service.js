@@ -6,6 +6,7 @@ import IpoAccount from '../models/IpoAccount.model.js';
 import StockHolding from '../models/StockHolding.model.js';
 import { transporter } from '../config/mailer.js';
 import { createNotification } from './notification.service.js';
+import { getFinalStatementData, drawFinalStatementPage } from './finalStatement.service.js';
 
 const FONT_CANDIDATES = [
   { regular: 'C:\\Windows\\Fonts\\segoeui.ttf', bold: 'C:\\Windows\\Fonts\\segoeuib.ttf' },
@@ -134,7 +135,12 @@ const drawSummaryBox = (doc, x, y, width, title, rows) => {
   });
 };
 
-export const generateStockReportPdfBuffer = async (user, accountsData, periodLabel = 'Current Month') => {
+export const generateStockReportPdfBuffer = async (
+  user,
+  accountsData,
+  periodLabel = 'Current Month',
+  finalStatementData = null
+) => {
   return new Promise((resolve, reject) => {
     try {
       const doc = new PDFDocument({
@@ -269,7 +275,7 @@ export const generateStockReportPdfBuffer = async (user, accountsData, periodLab
               accountColumns,
               [
                 idx + 1,
-                h.createdAt ? dayjs(h.createdAt).format('DD MMM YY') : '-',
+                (h.purchaseDate || h.createdAt) ? dayjs(h.purchaseDate || h.createdAt).format('DD MMM YY') : '-',
                 h.stockName,
                 qty,
                 formatINR(ipoPrice),
@@ -438,6 +444,10 @@ export const generateStockReportPdfBuffer = async (user, accountsData, periodLab
         { rowHeight: 24, bgColor: COLORS.totalBg, fontName: 'Bold', fontSize: 8 }
       );
 
+      if (finalStatementData) {
+        drawFinalStatementPage(doc, user, finalStatementData, { addNewPage: true });
+      }
+
       doc.end();
     } catch (err) {
       reject(err);
@@ -478,17 +488,20 @@ export const generateAndEmailStockReport = async (userId, options = {}) => {
     periodLabel = `Current Month (${dayjs().format('MMM YYYY')})`;
   }
 
-  const [accounts, holdings] = await Promise.all([
+  const [accounts, holdings, finalStatementData] = await Promise.all([
     IpoAccount.find({ userId }).sort({ createdAt: -1 }).lean(),
     StockHolding.find({
       userId,
       $or: [
-        { createdAt: { $gte: startDate, $lte: endDate } },
+        { purchaseDate: { $gte: startDate, $lte: endDate } },
+        { purchaseDate: { $exists: false }, createdAt: { $gte: startDate, $lte: endDate } },
+        { purchaseDate: null, createdAt: { $gte: startDate, $lte: endDate } },
         { isWithdrawn: true, withdrawnDate: { $gte: startDate, $lte: endDate } }
       ]
     })
-      .sort({ createdAt: 1 })
-      .lean()
+      .sort({ purchaseDate: 1, createdAt: 1 })
+      .lean(),
+    getFinalStatementData(userId, { includeCash: true })
   ]);
 
   if (accounts.length === 0) {
@@ -508,7 +521,7 @@ export const generateAndEmailStockReport = async (userId, options = {}) => {
     };
   });
 
-  const pdfBuffer = await generateStockReportPdfBuffer(user, accountsData, periodLabel);
+  const pdfBuffer = await generateStockReportPdfBuffer(user, accountsData, periodLabel, finalStatementData);
   const dateTag = dayjs().format('YYYY-MM-DD');
 
   const mailOptions = {

@@ -5,6 +5,7 @@ import dayjs from 'dayjs';
 import User from '../models/User.model.js';
 import IpoAccount from '../models/IpoAccount.model.js';
 import Expense from '../models/Expense.model.js';
+import { enrichWithdrawalsWithReturns } from './withdrawalReturn.service.js';
 import { transporter } from '../config/mailer.js';
 import { createNotification } from './notification.service.js';
 
@@ -86,7 +87,8 @@ export const generateCrDrPdfBuffer = async ({
   openingBalance,
   closingBalance,
   totalDr,
-  totalCr
+  totalCr,
+  showAdjustments = false
 }) => {
   return new Promise((resolve, reject) => {
     try {
@@ -157,19 +159,63 @@ export const generateCrDrPdfBuffer = async ({
             );
           }
 
-          const isCredit = tx.type === 'Credit';
+          const isIncomingTransfer = Boolean(
+            tx.isWithdrawal &&
+            tx.purposeAccountId &&
+            String(tx.purposeAccountId) === String(account._id)
+          );
+          const isCredit = tx.type === 'Credit' || isIncomingTransfer;
+          const ws = tx.isWithdrawal ? tx.withdrawalSummary : null;
+          const displayAmount = ws ? ws.netAmount : tx.amount;
+
+          let descText = tx.title;
+          if (ws && ws.returnedAmount > 0) {
+            const wFmt = Number(ws.withdrawnAmount).toLocaleString('en-IN');
+            const rFmt = Number(ws.returnedAmount).toLocaleString('en-IN');
+            descText = `${tx.title} (${wFmt} withdrawn, ${rFmt} returned)`;
+          }
+
           y = drawRow(
             doc,
             y,
             cols,
             [
               dayjs(tx.expenseDateTime).format('DD MMM YYYY'),
-              tx.title,
-              isCredit ? '-' : { text: formatINR(tx.amount), color: '#dc2626' },
-              isCredit ? { text: formatINR(tx.amount), color: '#16a34a' } : '-'
+              descText,
+              isCredit ? '-' : { text: formatINR(displayAmount), color: '#dc2626' },
+              isCredit ? { text: formatINR(displayAmount), color: '#16a34a' } : '-'
             ],
             { rowHeight: 22, bgColor: idx % 2 === 1 ? '#f8fafc' : null, fontName: 'Regular', fontSize: 9 }
           );
+
+          if (showAdjustments && ws && ws.returns.length > 0) {
+            ws.returns.forEach((ret) => {
+              if (y + 20 > bottomLimit - 95) {
+                doc.addPage({ size: 'A4', margin: 40 });
+                y = 40;
+                y = drawRow(
+                  doc,
+                  y,
+                  cols,
+                  cols.map((c) => c.label),
+                  { rowHeight: 24, bgColor: '#eef2ff', fontName: 'Bold', fontSize: 9.5, isHeader: true }
+                );
+              }
+              const retNote = ret.note ? `Return adjustment: ${ret.note}` : 'Return adjustment';
+              y = drawRow(
+                doc,
+                y,
+                cols,
+                [
+                  `  ${dayjs(ret.date).format('DD MMM YYYY')}`,
+                  `  ↳ ${retNote}`,
+                  '-',
+                  { text: formatINR(ret.amount), color: '#64748b' }
+                ],
+                { rowHeight: 18, bgColor: '#f1f5f9', fontName: 'Regular', fontSize: 8 }
+              );
+            });
+          }
         });
       }
 
@@ -222,7 +268,8 @@ export const generateCrDrPdfBuffer = async ({
   });
 };
 
-export const generateAndSendCrDrReport = async (userId, accountId) => {
+export const generateAndSendCrDrReport = async (userId, accountId, options = {}) => {
+  const { showAdjustments = false } = options || {};
   if (!accountId || !mongoose.Types.ObjectId.isValid(accountId)) {
     const err = new Error('Valid account ID is required');
     err.statusCode = 400;
@@ -248,19 +295,33 @@ export const generateAndSendCrDrReport = async (userId, accountId) => {
   const startDate = dayjs().startOf('month').toDate();
   const endDate = new Date();
 
-  const transactions = await Expense.find({
+  const rawTransactions = await Expense.find({
     userId,
-    ipoAccountId: account._id,
+    $or: [
+      { ipoAccountId: account._id },
+      { isWithdrawal: true, purposeAccountId: account._id }
+    ],
     expenseDateTime: { $gte: startDate, $lte: endDate }
   })
     .sort({ expenseDateTime: 1 })
     .lean();
 
+  const transactions = await enrichWithdrawalsWithReturns(rawTransactions);
+
   let totalDr = 0;
   let totalCr = 0;
   transactions.forEach((tx) => {
-    if (tx.type === 'Credit') totalCr += Number(tx.amount) || 0;
-    else totalDr += Number(tx.amount) || 0;
+    const isIncomingTransfer = Boolean(
+      tx.isWithdrawal &&
+      tx.purposeAccountId &&
+      String(tx.purposeAccountId) === String(account._id)
+    );
+    const amount = tx.isWithdrawal && tx.withdrawalSummary
+      ? Number(tx.withdrawalSummary.netAmount) || 0
+      : Number(tx.amount) || 0;
+
+    if (tx.type === 'Credit' || isIncomingTransfer) totalCr += amount;
+    else totalDr += amount;
   });
 
   const closingBalance = Number(account.balance) || 0;
@@ -275,7 +336,8 @@ export const generateAndSendCrDrReport = async (userId, accountId) => {
     openingBalance,
     closingBalance,
     totalDr,
-    totalCr
+    totalCr,
+    showAdjustments
   });
 
   const startLabel = dayjs(startDate).format('D MMM YYYY');
