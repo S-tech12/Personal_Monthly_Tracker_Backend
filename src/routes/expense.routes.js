@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { createFromVoice, parseFromVoice, createBulk, updateExpense, deleteExpense, getByDate, getSummary, getCategoryBreakdown, getRecent, getCurrentMonth, getCurrentWeek } from '../controllers/expense.controller.js';
+import { createFromVoice, parseFromVoice, createBulk, withdrawMoney, updateExpense, deleteExpense, getByDate, getSummary, getCategoryBreakdown, getRecent, getCurrentMonth, getCurrentWeek } from '../controllers/expense.controller.js';
+import { createReturn, updateReturn, deleteReturn } from '../controllers/withdrawalReturn.controller.js';
 import { protect } from '../middlewares/auth.middleware.js';
 
 const router = Router();
@@ -10,6 +11,7 @@ const router = Router();
 router.post('/voice', protect, createFromVoice);
 router.post('/voice/parse', protect, parseFromVoice);
 router.post('/bulk', protect, createBulk);
+router.post('/withdraw', protect, withdrawMoney);
 
 // so this route is responsible to get the expenses for date..
 router.get('/by-date', protect, getByDate);
@@ -25,6 +27,10 @@ router.get('/category-breakdown', protect, getCategoryBreakdown);
 router.get('/recent', protect, getRecent);
 router.get('/current-month', protect, getCurrentMonth);
 router.get('/current-week', protect, getCurrentWeek);
+
+router.put('/returns/:returnId', protect, updateReturn);
+router.delete('/returns/:returnId', protect, deleteReturn);
+router.post('/:id/returns', protect, createReturn);
 
 router.put('/:id', protect, updateExpense);
 router.patch('/:id', protect, updateExpense);

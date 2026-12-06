@@ -93,6 +93,7 @@ export const getBudgetOverview = async (userId) => {
       $match: {
         userId: { $in: objectIdVisibleIds },
         type: { $ne: 'Credit' },
+        isWithdrawal: { $ne: true },
         expenseDateTime: { $gte: startOfMonth, $lte: endOfMonth }
       }
     },
@@ -112,6 +113,7 @@ export const getBudgetOverview = async (userId) => {
       $match: {
         userId: { $in: objectIdVisibleIds },
         type: { $ne: 'Credit' },
+        isWithdrawal: { $ne: true },
         expenseDateTime: { $gte: startOfMonth, $lte: endOfMonth }
       }
     },

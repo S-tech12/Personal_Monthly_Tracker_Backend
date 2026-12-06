@@ -53,6 +53,25 @@ const expenseSchema = new mongoose.Schema({
     ref: 'IpoAccount',
     default: null,
     index: true
+  },
+  paymentMethod: {
+    type: String,
+    enum: ['account', 'cash'],
+    default: 'cash'
+  },
+  isWithdrawal: {
+    type: Boolean,
+    default: false,
+    index: true
+  },
+  purposeAccountId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'IpoAccount',
+    default: null
+  },
+  withdrawalPurpose: {
+    type: String,
+    default: null
   }
 }, { timestamps: true });
 

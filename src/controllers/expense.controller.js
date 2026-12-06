@@ -1,4 +1,4 @@
-import { createExpenseFromVoice, parseExpensesFromVoice, createExpenses, updateExpenseById, deleteExpenseById, getExpensesByDate, getExpenseSummary, getCategoryBreakdown as getCategoryBreakdownService, getRecentExpenses, getCurrentMonthExpenses, getCurrentWeekExpenses } from '../services/expense.service.js';
+import { createExpenseFromVoice, parseExpensesFromVoice, createExpenses, withdrawMoneyFromAccount, updateExpenseById, deleteExpenseById, getExpensesByDate, getExpenseSummary, getCategoryBreakdown as getCategoryBreakdownService, getRecentExpenses, getCurrentMonthExpenses, getCurrentWeekExpenses } from '../services/expense.service.js';
 
 
 // this function is used to create and store the expenses into the database..
@@ -89,6 +89,21 @@ export const createBulk = async (req, res, next) => {
       success: true,
       message: `${savedExpenses.length} expenses added successfully`,
       data: { expenses: savedExpenses, ...(warnings.length > 0 ? { warnings } : {}) }
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const withdrawMoney = async (req, res, next) => {
+  try {
+    const result = await withdrawMoneyFromAccount(req.user._id, req.body || {});
+    return res.status(201).json({
+      success: true,
+      message: result.cupboardAccount
+        ? `₹${result.expense.amount.toLocaleString('en-IN')} withdrawn and added to Cupboard`
+        : `₹${result.expense.amount.toLocaleString('en-IN')} withdrawn successfully`,
+      data: result
     });
   } catch (error) {
     next(error);

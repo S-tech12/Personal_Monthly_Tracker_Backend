@@ -63,6 +63,10 @@ const stockHoldingSchema = new mongoose.Schema(
       type: Date,
       default: null
     },
+    purchaseDate: {
+      type: Date,
+      default: Date.now
+    },
     notes: {
       type: String,
       default: '',

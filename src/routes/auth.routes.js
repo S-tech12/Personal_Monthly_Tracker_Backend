@@ -7,6 +7,7 @@ const router = express.Router();
 router.post('/signup', authController.signup);
 router.post('/verify-signup-otp', authController.verifySignupOtp);
 router.post('/login', authController.login);
+router.post('/refresh', authController.refresh);
 router.post('/logout', authController.logout);
 router.get('/me', protect, authController.getCurrentUser);
 router.post('/forgot-password', authController.forgotPassword);

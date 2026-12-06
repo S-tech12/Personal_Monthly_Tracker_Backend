@@ -1,7 +1,20 @@
+import crypto from 'node:crypto';
 import User from '../models/User.model.js';
+import RefreshToken from '../models/RefreshToken.model.js';
 import { createOtpRecord, verifyOtpRecord } from './otp.service.js';
 import { sendOtpEmail, sendNewPasswordEmail } from './email.service.js';
 import jwt from 'jsonwebtoken';
+
+export const ACCESS_TOKEN_MAX_AGE_MS = 15 * 60 * 1000; // 15 minutes
+export const REFRESH_TOKEN_MAX_AGE_MS = 10 * 24 * 60 * 60 * 1000; // 10 days
+
+const hashRefreshToken = (rawToken) =>
+  crypto.createHash('sha256').update(String(rawToken)).digest('hex');
+
+const signAccessToken = (userId) =>
+  jwt.sign({ userId }, process.env.JWT_SECRET, {
+    expiresIn: process.env.JWT_ACCESS_EXPIRES_IN || '15m'
+  });
 
 export const registerUser = async ({ name, email, password }) => {
   // it finds that entered email id is in the database or not?
@@ -86,13 +99,18 @@ export const loginUser = async ({ email, password }) => {
     throw error;
   }
 
-  // we need to generate the token and return it 
-  const token = jwt.sign({ userId: user._id }, process.env.JWT_SECRET, {
-    expiresIn: process.env.JWT_EXPIRES_IN || '1d'
+  // Short-lived access token + 10-day refresh token stored in DB
+  const token = signAccessToken(user._id);
+  const refreshToken = crypto.randomBytes(40).toString('hex');
+  await RefreshToken.create({
+    userId: user._id,
+    tokenHash: hashRefreshToken(refreshToken),
+    expiresAt: new Date(Date.now() + REFRESH_TOKEN_MAX_AGE_MS)
   });
 
   return {
     token,
+    refreshToken,
     user: {
       id: user._id,
       name: user.name,
@@ -102,6 +120,42 @@ export const loginUser = async ({ email, password }) => {
       memberSince: user.createdAt
     }
   };
+};
+
+export const refreshAccessToken = async (rawRefreshToken) => {
+  if (!rawRefreshToken || typeof rawRefreshToken !== 'string') {
+    const error = new Error('Refresh token is missing');
+    error.statusCode = 401;
+    throw error;
+  }
+
+  const tokenHash = hashRefreshToken(rawRefreshToken);
+  const stored = await RefreshToken.findOne({ tokenHash });
+
+  if (!stored || stored.revokedAt || stored.expiresAt <= new Date()) {
+    const error = new Error('Session expired. Please log in again');
+    error.statusCode = 401;
+    throw error;
+  }
+
+  const user = await User.findById(stored.userId).select('-password');
+  if (!user) {
+    const error = new Error('User no longer exists');
+    error.statusCode = 401;
+    throw error;
+  }
+
+  const token = signAccessToken(user._id);
+  return { token, user };
+};
+
+export const revokeRefreshToken = async (rawRefreshToken) => {
+  if (!rawRefreshToken || typeof rawRefreshToken !== 'string') return;
+  const tokenHash = hashRefreshToken(rawRefreshToken);
+  await RefreshToken.updateOne(
+    { tokenHash, revokedAt: null },
+    { $set: { revokedAt: new Date() } }
+  );
 };
 
 export const forgotPassword = async (email) => {

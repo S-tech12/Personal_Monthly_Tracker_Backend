@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import DailyReturn from '../models/DailyReturn.model.js';
 import IpoAccount from '../models/IpoAccount.model.js';
+import StockHolding from '../models/StockHolding.model.js';
 
 const createHttpError = (statusCode, message) => {
   const err = new Error(message);
@@ -103,12 +104,37 @@ export const saveTodayDailyReturns = async (userId, entries, targetDate = null) 
     saved.push(doc);
   }
 
-  return { date: dateStr, entries: saved };
+  const weekData = await getCurrentWeekDailyReturns(userId);
+  return { date: dateStr, entries: saved, weekData };
 };
 
 export const getTodayDailyReturns = async (userId) => {
   const todayStr = getTodayIstDateString();
-  const entries = await DailyReturn.find({ user: userId, date: todayStr }).lean();
+  const [entries, accounts, allHoldings, latestReturns] = await Promise.all([
+    DailyReturn.find({ user: userId, date: todayStr }).lean(),
+    IpoAccount.find({ userId }).lean(),
+    StockHolding.find({ userId }).lean(),
+    DailyReturn.find({ user: userId }).sort({ date: -1 }).lean()
+  ]);
+
+  const accountDefaults = accounts.map((acc) => {
+    const accId = String(acc._id);
+    const accHoldings = allHoldings.filter((h) => String(h.accountId) === accId);
+
+    if (accHoldings.length > 0) {
+      const activeInvested = accHoldings
+        .filter((h) => h.status === 'holding' && !h.isWithdrawn)
+        .reduce((sum, h) => sum + (Number(h.investedAmount) || 0), 0);
+      return { accountId: accId, totalInvested: activeInvested };
+    }
+
+    const latestForAcc = latestReturns.find((r) => String(r.account) === accId);
+    return {
+      accountId: accId,
+      totalInvested: latestForAcc ? Number(latestForAcc.totalInvested) || 0 : 0
+    };
+  });
+
   return {
     date: todayStr,
     entries: entries.map((e) => ({
@@ -118,7 +144,8 @@ export const getTodayDailyReturns = async (userId) => {
       totalInvested: e.totalInvested,
       totalReturns: e.totalReturns,
       oneDayReturns: e.oneDayReturns
-    }))
+    })),
+    accountDefaults
   };
 };
 
