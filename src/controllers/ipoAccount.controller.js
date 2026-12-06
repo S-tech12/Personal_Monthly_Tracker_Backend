@@ -3,7 +3,8 @@ import {
   getIpoAccounts,
   getIpoAccountById,
   updateIpoAccount,
-  deleteIpoAccount
+  deleteIpoAccount,
+  verifyIpoAccount
 } from '../services/ipoAccount.service.js';
 import { apiResponse } from '../utils/apiResponse.js';
 
@@ -87,6 +88,22 @@ export const deleteAccount = async (req, res, next) => {
       return apiResponse(res, 404, 'Account not found');
     }
     return apiResponse(res, 200, 'Account deleted successfully');
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const verifyAccount = async (req, res, next) => {
+  try {
+    const { actualBalance, adjustToActual } = req.body || {};
+    const result = await verifyIpoAccount(req.user._id, req.params.id, {
+      actualBalance,
+      adjustToActual
+    });
+    if (!result) {
+      return apiResponse(res, 404, 'Account not found');
+    }
+    return apiResponse(res, 200, 'Account verified successfully', result);
   } catch (error) {
     next(error);
   }
