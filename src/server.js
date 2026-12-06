@@ -8,12 +8,14 @@ import { connectDB } from './config/db.js';
 
 // this is our cron job and it is mainly used to send the monthly or weekly expense report
 import { initScheduledJobs } from './config/cron.js';
+import { logWebAuthnConfig } from './services/webauthn.service.js';
 
 
 // this is the function which first connect the database and then run the cron job function and then start the server..
 const startServer = async () => {
   await connectDB();
   initScheduledJobs();
+  logWebAuthnConfig();
 
   const PORT = process.env.PORT || 5000;
   app.listen(PORT, () => {

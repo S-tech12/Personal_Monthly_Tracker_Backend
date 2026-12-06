@@ -43,6 +43,10 @@ const userSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  webauthnUserId: {
+    type: String,
+    default: null
+  },
   reportFrequency: {
     type: String,
     enum: {
