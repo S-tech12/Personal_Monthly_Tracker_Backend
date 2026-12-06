@@ -24,6 +24,15 @@ const ipoAccountSchema = new mongoose.Schema(
       min: [0, 'Balance cannot be negative'],
       default: 0
     },
+    openingBalance: {
+      type: Number,
+      default: null
+    },
+    blocked: {
+      type: Number,
+      min: [0, 'Blocked amount cannot be negative'],
+      default: 0
+    },
     lastVerifiedAt: {
       type: Date,
       default: Date.now

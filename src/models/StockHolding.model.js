@@ -67,6 +67,17 @@ const stockHoldingSchema = new mongoose.Schema(
       type: Date,
       default: Date.now
     },
+    ipoApplicationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'IpoApplication',
+      default: null,
+      index: true
+    },
+    ipoName: {
+      type: String,
+      default: '',
+      trim: true
+    },
     notes: {
       type: String,
       default: '',

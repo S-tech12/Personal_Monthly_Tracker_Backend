@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
   createAccount,
   getAccounts,
+  getAccountsSummary,
   getAccount,
   updateAccount,
   deleteAccount,
@@ -17,7 +18,10 @@ import {
 import {
   applyIpo,
   getApplications,
+  getApplicationSections,
   getNeedsAction,
+  updateApplicationLots,
+  deleteApplication,
   updateStatus,
   updateResultsBulk
 } from '../controllers/ipoApplication.controller.js';
@@ -52,6 +56,7 @@ const router = Router();
 // Accounts CRUD
 router.post('/accounts', protect, createAccount);
 router.get('/accounts', protect, getAccounts);
+router.get('/accounts/summary', protect, getAccountsSummary);
 router.get('/accounts/:id', protect, getAccount);
 router.put('/accounts/:id', protect, updateAccount);
 router.delete('/accounts/:id', protect, deleteAccount);
@@ -67,8 +72,11 @@ router.delete('/upcoming/:id', protect, deleteUpcomingIpo);
 // Applications & Needs Action
 router.post('/applications', protect, applyIpo);
 router.get('/applications', protect, getApplications);
+router.get('/applications/sections', protect, getApplicationSections);
 router.get('/applications/needs-action', protect, getNeedsAction);
 router.post('/applications/update-results', protect, updateResultsBulk);
+router.put('/applications/:id', protect, updateApplicationLots);
+router.delete('/applications/:id', protect, deleteApplication);
 router.put('/applications/:id/status', protect, updateStatus);
 
 // Stock Accounts & Holdings

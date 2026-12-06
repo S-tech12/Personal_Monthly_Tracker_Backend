@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import IpoAccount from '../models/IpoAccount.model.js';
 import StockHolding from '../models/StockHolding.model.js';
 import Expense from '../models/Expense.model.js';
+import { getEnrichedIpoAccounts } from '../utils/accountBalance.js';
 
 const createHttpError = (statusCode, message) => {
   const err = new Error(message);
@@ -26,7 +27,7 @@ const computeTotals = (holdings) => {
 
 export const getStockAccountsSummary = async (userId) => {
   const [accounts, holdings] = await Promise.all([
-    IpoAccount.find({ userId }).sort({ createdAt: -1 }).lean(),
+    getEnrichedIpoAccounts(userId),
     StockHolding.find({ userId, status: 'holding' }).sort({ purchaseDate: -1, createdAt: -1 }).lean()
   ]);
 
@@ -40,7 +41,10 @@ export const getStockAccountsSummary = async (userId) => {
       _id: acc._id,
       nickname: acc.nickname,
       brokerName: acc.brokerName,
-      balance: Number(acc.balance) || 0,
+      balance: acc.totalBalance,
+      totalBalance: acc.totalBalance,
+      blockedAmount: acc.blockedAmount,
+      freeAmount: acc.freeAmount,
       lastVerifiedAt: acc.lastVerifiedAt,
       ...metrics,
       holdings: accHoldings.map((h) => ({
@@ -57,7 +61,7 @@ export const getStockAccountDetail = async (userId, accountId) => {
     throw createHttpError(400, 'Invalid account ID');
   }
 
-  const account = await IpoAccount.findOne({ _id: accountId, userId }).lean();
+  const account = await getEnrichedIpoAccounts(userId, { accountId });
   if (!account) {
     throw createHttpError(404, 'Account not found');
   }
@@ -73,7 +77,10 @@ export const getStockAccountDetail = async (userId, accountId) => {
     _id: account._id,
     nickname: account.nickname,
     brokerName: account.brokerName,
-    balance: Number(account.balance) || 0,
+    balance: account.totalBalance,
+    totalBalance: account.totalBalance,
+    blockedAmount: account.blockedAmount,
+    freeAmount: account.freeAmount,
     lastVerifiedAt: account.lastVerifiedAt,
     ...metrics,
     holdings: holdings.map((h) => ({

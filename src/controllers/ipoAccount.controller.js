@@ -2,6 +2,7 @@ import {
   createIpoAccount,
   getIpoAccounts,
   getIpoAccountById,
+  getIpoSummaryStats,
   updateIpoAccount,
   deleteIpoAccount,
   verifyIpoAccount
@@ -52,6 +53,15 @@ export const getAccounts = async (req, res, next) => {
   try {
     const accounts = await getIpoAccounts(req.user._id);
     return apiResponse(res, 200, 'Accounts retrieved successfully', accounts);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getAccountsSummary = async (req, res, next) => {
+  try {
+    const summary = await getIpoSummaryStats(req.user._id);
+    return apiResponse(res, 200, 'Account summary retrieved successfully', summary);
   } catch (error) {
     next(error);
   }
