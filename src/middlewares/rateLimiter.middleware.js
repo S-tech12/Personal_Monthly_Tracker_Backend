@@ -27,3 +27,9 @@ export const webAuthnAuthRateLimiter = createRateLimiter({
   max: 20,
   message: 'Too many fingerprint authentication attempts. Please wait a few minutes.'
 });
+
+export const webAuthnGeneralRateLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  max: 30,
+  message: 'Too many fingerprint management requests. Please wait a few minutes.'
+});

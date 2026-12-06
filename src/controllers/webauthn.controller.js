@@ -4,7 +4,8 @@ import { apiResponse } from '../utils/apiResponse.js';
 
 export const getRegisterOptions = async (req, res, next) => {
   try {
-    const options = await webauthnService.createRegistrationOptions(req.user);
+    const { currentPassword } = req.body || {};
+    const options = await webauthnService.createRegistrationOptions(req.user, currentPassword);
     return apiResponse(res, 200, 'Registration options generated', options);
   } catch (error) {
     next(error);
@@ -13,11 +14,12 @@ export const getRegisterOptions = async (req, res, next) => {
 
 export const verifyRegister = async (req, res, next) => {
   try {
-    const { response, deviceName } = req.body || {};
+    const { response, deviceName, currentPassword } = req.body || {};
     const device = await webauthnService.verifyAndSaveRegistration(
       req.user._id,
       response,
-      deviceName
+      deviceName,
+      currentPassword
     );
     return apiResponse(res, 201, 'Fingerprint registered for this device', { device });
   } catch (error) {
@@ -75,7 +77,12 @@ export const listDevices = async (req, res, next) => {
 
 export const removeDevice = async (req, res, next) => {
   try {
-    const result = await webauthnService.removeUserDevice(req.user._id, req.params.id);
+    const { currentPassword } = req.body || {};
+    const result = await webauthnService.removeUserDevice(
+      req.user._id,
+      req.params.id,
+      currentPassword
+    );
     return apiResponse(res, 200, 'Device removed successfully', result);
   } catch (error) {
     next(error);
