@@ -200,6 +200,7 @@ export const getCurrentUser = async (req, res, next) => {
       profilePictureUrl: req.user.profilePictureUrl,
       defaultCurrency: req.user.defaultCurrency,
       memberSince: req.user.createdAt,
+      requireFingerprintForSensitiveActions: Boolean(req.user.requireFingerprintForSensitiveActions),
       hasFamily,
       isHeadOfFamily
     };

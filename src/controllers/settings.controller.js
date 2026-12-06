@@ -81,7 +81,7 @@ export const getSettings = async (req, res, next) => {
   try {
 
     // now first it will fetch the user from the database and select only 3 properties.
-    const user = await User.findById(req.user._id).select('defaultCurrency reportFrequency notificationPreferences');
+    const user = await User.findById(req.user._id).select('defaultCurrency reportFrequency notificationPreferences requireFingerprintForSensitiveActions');
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
@@ -93,7 +93,8 @@ export const getSettings = async (req, res, next) => {
         settings: {
           defaultCurrency: user.defaultCurrency,
           reportFrequency: user.reportFrequency,
-          notificationPreferences: user.notificationPreferences
+          notificationPreferences: user.notificationPreferences,
+          requireFingerprintForSensitiveActions: Boolean(user.requireFingerprintForSensitiveActions)
         }
       }
     });

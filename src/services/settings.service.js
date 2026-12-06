@@ -3,21 +3,26 @@ import { createNotification } from './notification.service.js';
 
 export const updateSettings = async (userId, settingsData) => {
 
-  // first it will extract the data from the settingsData
-  const { defaultCurrency, reportFrequency, notificationPreferences } = settingsData;
+  const {
+    defaultCurrency,
+    reportFrequency,
+    notificationPreferences,
+    requireFingerprintForSensitiveActions
+  } = settingsData;
 
-
-  // first it will fetch the data from the User model
   const user = await User.findById(userId);
   if (!user) {
     throw new Error('User not found');
   }
 
-  const currencyChanged = user.defaultCurrency !== defaultCurrency;
+  const currencyChanged = defaultCurrency !== undefined && user.defaultCurrency !== defaultCurrency;
 
-  user.defaultCurrency = defaultCurrency;
-  user.reportFrequency = reportFrequency;
-  user.notificationPreferences = notificationPreferences;
+  if (defaultCurrency !== undefined) user.defaultCurrency = defaultCurrency;
+  if (reportFrequency !== undefined) user.reportFrequency = reportFrequency;
+  if (notificationPreferences !== undefined) user.notificationPreferences = notificationPreferences;
+  if (requireFingerprintForSensitiveActions !== undefined) {
+    user.requireFingerprintForSensitiveActions = Boolean(requireFingerprintForSensitiveActions);
+  }
 
   await user.save();
 
