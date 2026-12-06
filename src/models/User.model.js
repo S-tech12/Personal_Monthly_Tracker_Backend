@@ -39,6 +39,10 @@ const userSchema = new mongoose.Schema({
     reportEmails: { type: Boolean, default: true },
     unusualSpendingAlerts: { type: Boolean, default: true }
   },
+  requireFingerprintForSensitiveActions: {
+    type: Boolean,
+    default: false
+  },
   reportFrequency: {
     type: String,
     enum: {

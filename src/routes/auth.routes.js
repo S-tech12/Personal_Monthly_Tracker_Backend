@@ -1,6 +1,8 @@
 import express from 'express';
 import * as authController from '../controllers/auth.controller.js';
+import * as webauthnController from '../controllers/webauthn.controller.js';
 import { protect } from '../middlewares/auth.middleware.js';
+import { webAuthnAuthRateLimiter } from '../middlewares/rateLimiter.middleware.js';
 
 const router = express.Router();
 
@@ -14,5 +16,13 @@ router.post('/forgot-password', authController.forgotPassword);
 router.post('/reset-password', authController.resetPassword);
 router.patch('/update-password', protect, authController.updatePassword);
 router.delete('/delete-account', protect, authController.deleteAccount);
+
+// WebAuthn / Fingerprint Passkey Routes
+router.post('/webauthn/register/options', protect, webauthnController.getRegisterOptions);
+router.post('/webauthn/register/verify', protect, webauthnController.verifyRegister);
+router.post('/webauthn/authenticate/options', webAuthnAuthRateLimiter, webauthnController.getAuthenticateOptions);
+router.post('/webauthn/authenticate/verify', webAuthnAuthRateLimiter, webauthnController.verifyAuthenticate);
+router.get('/webauthn/devices', protect, webauthnController.listDevices);
+router.delete('/webauthn/devices/:id', protect, webauthnController.removeDevice);
 
 export default router;

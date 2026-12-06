@@ -100,6 +100,10 @@ export const loginUser = async ({ email, password }) => {
   }
 
   // Short-lived access token + 10-day refresh token stored in DB
+  return await issueSessionForUser(user);
+};
+
+export const issueSessionForUser = async (user) => {
   const token = signAccessToken(user._id);
   const refreshToken = crypto.randomBytes(40).toString('hex');
   await RefreshToken.create({
@@ -117,7 +121,8 @@ export const loginUser = async ({ email, password }) => {
       email: user.email,
       profilePictureUrl: user.profilePictureUrl,
       defaultCurrency: user.defaultCurrency,
-      memberSince: user.createdAt
+      memberSince: user.createdAt,
+      requireFingerprintForSensitiveActions: Boolean(user.requireFingerprintForSensitiveActions)
     }
   };
 };
