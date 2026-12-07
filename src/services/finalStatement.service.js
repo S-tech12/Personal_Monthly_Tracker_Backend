@@ -2,12 +2,14 @@ import fs from 'node:fs';
 import PDFDocument from 'pdfkit';
 import dayjs from 'dayjs';
 import User from '../models/User.model.js';
-import IpoAccount from '../models/IpoAccount.model.js';
 import StockHolding from '../models/StockHolding.model.js';
+import { getEnrichedIpoAccounts } from '../utils/accountBalance.js';
 
 const FONT_CANDIDATES = [
   { regular: 'C:\\Windows\\Fonts\\segoeui.ttf', bold: 'C:\\Windows\\Fonts\\segoeuib.ttf' },
-  { regular: 'C:\\Windows\\Fonts\\arial.ttf', bold: 'C:\\Windows\\Fonts\\arialbd.ttf' }
+  { regular: 'C:\\Windows\\Fonts\\arial.ttf', bold: 'C:\\Windows\\Fonts\\arialbd.ttf' },
+  { regular: '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', bold: '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf' },
+  { regular: '/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf', bold: '/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf' }
 ];
 
 const resolveFonts = () => {
@@ -32,15 +34,15 @@ const isCashAccountDoc = (acc) => {
   return /^cupboard$/i.test(nick) || /\bcash\b|\bhome\b/i.test(broker);
 };
 
-export const formatINR = (val, signed = false) => {
+export const formatINR = (val, signed = false, currencySymbol = '₹') => {
   const num = Number(val) || 0;
   const abs = Math.abs(num).toLocaleString('en-IN', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2
   });
-  if (num < 0) return `-₹${abs}`;
-  if (signed && num > 0) return `+₹${abs}`;
-  return `₹${abs}`;
+  if (num < 0) return `-${currencySymbol}${abs}`;
+  if (signed && num > 0) return `+${currencySymbol}${abs}`;
+  return `${currencySymbol}${abs}`;
 };
 
 export const getFinalStatementData = async (userId, { asOn, includeCash = true } = {}) => {
@@ -49,7 +51,7 @@ export const getFinalStatementData = async (userId, { asOn, includeCash = true }
   const asOnEnd = dayjs(effectiveAsOn).endOf('day').toDate();
 
   const [accounts, heldStocks] = await Promise.all([
-    IpoAccount.find({ userId }).sort({ createdAt: -1 }).lean(),
+    getEnrichedIpoAccounts(userId),
     StockHolding.find({
       userId,
       status: 'holding',
@@ -67,7 +69,7 @@ export const getFinalStatementData = async (userId, { asOn, includeCash = true }
 
   for (const acc of accounts) {
     const accId = String(acc._id);
-    const amountInBank = Number(acc.balance) || 0;
+    const amountInBank = acc.totalBalance;
     const isCash = isCashAccountDoc(acc);
 
     if (isCash) {
@@ -150,6 +152,8 @@ export const drawFinalStatementPage = (doc, user, statementData, { addNewPage = 
   if (addNewPage) {
     doc.addPage({ size: 'A4', layout: 'landscape', margin: 28 });
   }
+  const hasUnicodeFont = Boolean(resolveFonts());
+  const fmt = (val, signed = false) => formatINR(val, signed, hasUnicodeFont ? '₹' : 'Rs. ');
 
   const asOnLabel = dayjs(statementData.asOn).format('DD MMM YYYY');
   doc.font('Bold').fontSize(15).fillColor('#00236f').text('Final Statement of Account', 28, 26);
@@ -204,7 +208,7 @@ export const drawFinalStatementPage = (doc, user, statementData, { addNewPage = 
   );
 
   if (statementData.rows.length === 0) {
-    y = drawRow(y, ['No accounts found', formatINR(0), formatINR(0), formatINR(0), formatINR(0)], {
+    y = drawRow(y, ['No accounts found', fmt(0), fmt(0), fmt(0), fmt(0)], {
       h: 22,
       bg: '#f8fafc'
     });
@@ -219,10 +223,10 @@ export const drawFinalStatementPage = (doc, user, statementData, { addNewPage = 
         y,
         [
           nameLabel,
-          formatINR(r.amountInBank),
-          formatINR(r.investedInStock),
-          { text: formatINR(r.profitLoss, true), color: r.profitLoss >= 0 ? '#16a34a' : '#dc2626' },
-          formatINR(r.finalAmount)
+          fmt(r.amountInBank),
+          fmt(r.investedInStock),
+          { text: fmt(r.profitLoss, true), color: r.profitLoss >= 0 ? '#16a34a' : '#dc2626' },
+          fmt(r.finalAmount)
         ],
         { h: 22, bg: idx % 2 === 1 ? '#f8fafc' : null }
       );
@@ -234,10 +238,10 @@ export const drawFinalStatementPage = (doc, user, statementData, { addNewPage = 
     y,
     [
       'TOTAL',
-      formatINR(tot.amountInBank),
-      formatINR(tot.investedInStock),
-      { text: formatINR(tot.profitLoss, true), color: tot.profitLoss >= 0 ? '#16a34a' : '#dc2626' },
-      formatINR(tot.finalAmount)
+      fmt(tot.amountInBank),
+      fmt(tot.investedInStock),
+      { text: fmt(tot.profitLoss, true), color: tot.profitLoss >= 0 ? '#16a34a' : '#dc2626' },
+      fmt(tot.finalAmount)
     ],
     { h: 24, bg: '#e2e8f0', font: 'Bold', size: 8.8 }
   );

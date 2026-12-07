@@ -1,25 +1,33 @@
 import IpoAccount from '../models/IpoAccount.model.js';
+import { getEnrichedIpoAccounts, getIpoAccountsSummary } from '../utils/accountBalance.js';
 
 export const createIpoAccount = async (userId, accountData) => {
   const { nickname, brokerName, balance } = accountData;
+  const initialBalance = Number(balance) || 0;
 
   const newAccount = new IpoAccount({
     userId,
     nickname: nickname.trim(),
     brokerName: brokerName.trim(),
-    balance: Number(balance) || 0,
+    balance: initialBalance,
+    openingBalance: initialBalance,
     lastVerifiedAt: new Date()
   });
 
-  return await newAccount.save();
+  const saved = await newAccount.save();
+  return await getEnrichedIpoAccounts(userId, { accountId: saved._id });
 };
 
 export const getIpoAccounts = async (userId) => {
-  return await IpoAccount.find({ userId }).sort({ createdAt: -1 });
+  return await getEnrichedIpoAccounts(userId);
 };
 
 export const getIpoAccountById = async (userId, accountId) => {
-  return await IpoAccount.findOne({ _id: accountId, userId });
+  return await getEnrichedIpoAccounts(userId, { accountId });
+};
+
+export const getIpoSummaryStats = async (userId) => {
+  return await getIpoAccountsSummary(userId);
 };
 
 export const updateIpoAccount = async (userId, accountId, updates) => {
@@ -29,11 +37,13 @@ export const updateIpoAccount = async (userId, accountId, updates) => {
   if (updates.balance !== undefined) allowedUpdates.balance = Number(updates.balance);
   if (updates.lastVerifiedAt !== undefined) allowedUpdates.lastVerifiedAt = updates.lastVerifiedAt;
 
-  return await IpoAccount.findOneAndUpdate(
+  const updated = await IpoAccount.findOneAndUpdate(
     { _id: accountId, userId },
     { $set: allowedUpdates },
     { new: true, runValidators: true }
   );
+  if (!updated) return null;
+  return await getEnrichedIpoAccounts(userId, { accountId: updated._id });
 };
 
 export const deleteIpoAccount = async (userId, accountId) => {
@@ -60,8 +70,10 @@ export const verifyIpoAccount = async (userId, accountId, { actualBalance, adjus
   account.lastVerifiedAt = new Date();
   await account.save();
 
+  const enrichedAccount = await getEnrichedIpoAccounts(userId, { accountId: account._id });
+
   return {
-    account,
+    account: enrichedAccount,
     difference,
     adjusted: Boolean(adjustToActual)
   };
