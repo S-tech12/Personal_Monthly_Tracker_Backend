@@ -1,0 +1,1 @@
+export const LONG_TERM_HOLDING_DAYS = 365;

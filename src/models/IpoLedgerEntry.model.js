@@ -20,6 +20,12 @@ const ipoLedgerEntrySchema = new mongoose.Schema(
       required: false,
       index: true
     },
+    saleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'StockSale',
+      required: false,
+      index: true
+    },
     ipoName: {
       type: String,
       required: true,
@@ -27,7 +33,14 @@ const ipoLedgerEntrySchema = new mongoose.Schema(
     },
     type: {
       type: String,
-      enum: ['IPO allotment', 'IPO block released', 'IPO balance correction'],
+      enum: [
+        'IPO allotment',
+        'IPO block released',
+        'IPO balance correction',
+        'Shares sold',
+        'Sale proceeds withdrawn',
+        'Sale withdrawal reversed'
+      ],
       required: true
     },
     amount: {

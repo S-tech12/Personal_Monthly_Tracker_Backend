@@ -5,6 +5,7 @@ import dayjs from 'dayjs';
 import User from '../models/User.model.js';
 import IpoAccount from '../models/IpoAccount.model.js';
 import StockHolding from '../models/StockHolding.model.js';
+import StockSale from '../models/StockSale.model.js';
 import DailyReturn from '../models/DailyReturn.model.js';
 import { transporter } from '../config/mailer.js';
 import { createNotification } from './notification.service.js';
@@ -90,25 +91,49 @@ export const getMonthlyReportData = async (userId, { fromMonth, toMonth, account
 
   const holdingQuery = { userId };
   const dailyQuery = { user: userId };
+  const saleQuery = { userId };
   if (selectedAccount) {
     holdingQuery.accountId = selectedAccount._id;
     dailyQuery.account = selectedAccount._id;
+    saleQuery.accountId = selectedAccount._id;
   }
 
-  const [accounts, holdings, dailyReturns] = await Promise.all([
+  const [accounts, holdings, dailyReturns, sales] = await Promise.all([
     IpoAccount.find({ userId }).sort({ createdAt: -1 }).lean(),
     StockHolding.find(holdingQuery).lean(),
-    DailyReturn.find(dailyQuery).sort({ date: 1 }).lean()
+    DailyReturn.find(dailyQuery).sort({ date: 1 }).lean(),
+    StockSale.find(saleQuery).lean()
   ]);
+
+  const migratedHoldingIds = new Set();
+  const nonLegacyAllocByHolding = new Map();
+  for (const s of sales) {
+    if (s.isLegacyMigrated) {
+      for (const a of s.allocations || []) migratedHoldingIds.add(String(a.holdingId));
+    } else {
+      for (const a of s.allocations || []) {
+        const hid = String(a.holdingId);
+        const arr = nonLegacyAllocByHolding.get(hid) || [];
+        arr.push({ saleMonth: s.saleDate.slice(0, 7), quantity: Number(a.quantity) || 0, costAmount: Number(a.costAmount) || 0 });
+        nonLegacyAllocByHolding.set(hid, arr);
+      }
+    }
+  }
 
   // Determine earliest entry month
   const allMonths = [];
   for (const h of holdings) {
     const pm = toIstMonth(h.purchaseDate || h.createdAt);
     if (pm) allMonths.push(pm);
-    if (h.isWithdrawn || h.status === 'sold') {
+    if ((h.isWithdrawn || h.status === 'sold') && Number(h.quantity) > 0 && !migratedHoldingIds.has(String(h._id))) {
       const wm = toIstMonth(h.withdrawnDate || h.updatedAt);
       if (wm) allMonths.push(wm);
+    }
+  }
+  for (const s of sales) {
+    if (s.saleDate) allMonths.push(s.saleDate.slice(0, 7));
+    for (const w of s.withdrawals || []) {
+      if (w.date) allMonths.push(w.date.slice(0, 7));
     }
   }
   for (const dr of dailyReturns) {
@@ -159,20 +184,50 @@ export const getMonthlyReportData = async (userId, { fromMonth, toMonth, account
   const computedRows = [];
 
   for (const month of timeline) {
-    // 1. Bought / allotted in this month
+    // 1. Bought / allotted in this month (reconstruct original invested before any non-legacy partial/full sales)
     const bought = holdings.filter((h) => toIstMonth(h.purchaseDate || h.createdAt) === month);
     const boughtCompanies = new Set(bought.map((h) => h.stockName.trim().toLowerCase())).size;
-    const boughtInvested = bought.reduce((s, h) => s + (Number(h.investedAmount) || 0), 0);
+    const boughtInvested = bought.reduce((s, h) => {
+      const allocs = nonLegacyAllocByHolding.get(String(h._id)) || [];
+      const soldCost = allocs.reduce((cs, a) => cs + a.costAmount, 0);
+      return s + (Number(h.investedAmount) || 0) + soldCost;
+    }, 0);
 
-    // 2. Withdrawn (received) & 3. Realised profit in this month
-    const sold = holdings.filter(
-      (h) => (h.isWithdrawn || h.status === 'sold') && toIstMonth(h.withdrawnDate || h.updatedAt) === month
+    // 2. Withdrawn (received) based on withdrawal date & 3. Realised profit based on SALE date
+    const monthSales = sales.filter((s) => s.saleDate && s.saleDate.slice(0, 7) === month);
+    const legacySoldInMonth = holdings.filter(
+      (h) =>
+        (h.isWithdrawn || h.status === 'sold') &&
+        Number(h.quantity) > 0 &&
+        !migratedHoldingIds.has(String(h._id)) &&
+        toIstMonth(h.withdrawnDate || h.updatedAt) === month
     );
-    const withdrawnReceived = sold.reduce((s, h) => s + (Number(h.currentValue) || 0), 0);
-    const soldInvested = sold.reduce((s, h) => s + (Number(h.investedAmount) || 0), 0);
-    const realisedProfit = withdrawnReceived - soldInvested;
 
-    // 4. Holding returns (month-end): last saved DailyReturn entry of this month, or fallback to last price update of holdings held at month-end
+    const salesRealisedProfit = monthSales.reduce((s, sale) => s + (Number(sale.realisedPL) || 0), 0);
+    const legacyRealisedProfit = legacySoldInMonth.reduce(
+      (s, h) => s + ((Number(h.currentValue) || 0) - (Number(h.investedAmount) || 0)),
+      0
+    );
+    const realisedProfit = salesRealisedProfit + legacyRealisedProfit;
+
+    const salesWithdrawnInMonth = sales.reduce((sum, sale) => {
+      if (sale.isLegacyMigrated) {
+        return sale.saleDate && sale.saleDate.slice(0, 7) === month
+          ? sum + (Number(sale.withdrawnAmount) || 0)
+          : sum;
+      }
+      const wSum = (sale.withdrawals || [])
+        .filter((w) => w.date && w.date.slice(0, 7) === month)
+        .reduce((ws, w) => ws + (Number(w.amount) || 0), 0);
+      return sum + wSum;
+    }, 0);
+    const legacyWithdrawnInMonth = legacySoldInMonth.reduce(
+      (s, h) => s + (Number(h.currentValue) || 0),
+      0
+    );
+    const withdrawnReceived = salesWithdrawnInMonth + legacyWithdrawnInMonth;
+
+    // 4. Holding returns (month-end): last saved DailyReturn entry of this month, or fallback to holdings held at month-end
     const monthDaily = dailyReturns.filter((dr) => dr.date && dr.date.startsWith(month));
     let holdingReturns = 0;
     if (monthDaily.length > 0) {
@@ -181,19 +236,28 @@ export const getMonthlyReportData = async (userId, { fromMonth, toMonth, account
         .filter((dr) => dr.date === lastDate)
         .reduce((s, dr) => s + (Number(dr.totalReturns) || 0), 0);
     } else {
-      const stillHeldAtMonthEnd = holdings.filter((h) => {
+      holdingReturns = holdings.reduce((s, h) => {
         const pm = toIstMonth(h.purchaseDate || h.createdAt);
-        if (!pm || pm > month) return false;
-        if (h.isWithdrawn || h.status === 'sold') {
+        if (!pm || pm > month) return s;
+
+        if ((h.isWithdrawn || h.status === 'sold') && Number(h.quantity) > 0 && !migratedHoldingIds.has(String(h._id))) {
           const wm = toIstMonth(h.withdrawnDate || h.updatedAt);
-          return wm && wm > month;
+          if (!wm || wm <= month) return s;
+          return s + ((Number(h.currentValue) || 0) - (Number(h.investedAmount) || 0));
         }
-        return true;
-      });
-      holdingReturns = stillHeldAtMonthEnd.reduce(
-        (s, h) => s + ((Number(h.currentValue) || 0) - (Number(h.investedAmount) || 0)),
-        0
-      );
+
+        // For active or StockSale-sold holdings, reconstruct shares held at end of `month`
+        const futureAllocs = (nonLegacyAllocByHolding.get(String(h._id)) || []).filter(
+          (a) => a.saleMonth > month
+        );
+        const futureSoldQty = futureAllocs.reduce((q, a) => q + a.quantity, 0);
+        const futureSoldCost = futureAllocs.reduce((c, a) => c + a.costAmount, 0);
+        const qtyAtMonthEnd = (Number(h.quantity) || 0) + futureSoldQty;
+        if (qtyAtMonthEnd <= 0) return s;
+        const costAtMonthEnd = (Number(h.investedAmount) || 0) + futureSoldCost;
+        const currValAtMonthEnd = qtyAtMonthEnd * (Number(h.currentPrice) || 0);
+        return s + (currValAtMonthEnd - costAtMonthEnd);
+      }, 0);
     }
 
     // 5. Total profit till date
@@ -208,7 +272,12 @@ export const getMonthlyReportData = async (userId, { fromMonth, toMonth, account
     const status = monthlyPL > 0 ? 'PROFIT' : monthlyPL < 0 ? 'LOSS' : 'FLAT';
 
     const hasActivity =
-      bought.length > 0 || sold.length > 0 || monthDaily.length > 0 || holdingReturns !== 0;
+      bought.length > 0 ||
+      monthSales.length > 0 ||
+      legacySoldInMonth.length > 0 ||
+      salesWithdrawnInMonth > 0 ||
+      monthDaily.length > 0 ||
+      holdingReturns !== 0;
 
     computedRows.push({
       month,

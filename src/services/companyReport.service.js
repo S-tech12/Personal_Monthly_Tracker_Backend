@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 import PDFDocument from 'pdfkit';
 import dayjs from 'dayjs';
 import StockHolding from '../models/StockHolding.model.js';
+import StockSale from '../models/StockSale.model.js';
 import StockPriceHistory from '../models/StockPriceHistory.model.js';
 import IpoAccount from '../models/IpoAccount.model.js';
 import User from '../models/User.model.js';
@@ -92,36 +93,73 @@ const validateAccounts = async (userId, rawAccountIds, rawSingleAccountId = null
   return { accountIds, ownedAccounts };
 };
 
-const buildCompanyEvents = (holdings) => {
+export const buildCompanyEvents = (holdings, stockSales = []) => {
   const buys = [];
   const sales = [];
 
+  const migratedHoldingIds = new Set();
+  const nonLegacyAllocByHolding = new Map();
+
+  for (const s of stockSales) {
+    if (s.isLegacyMigrated) {
+      for (const a of s.allocations || []) migratedHoldingIds.add(String(a.holdingId));
+    } else {
+      for (const a of s.allocations || []) {
+        const hid = String(a.holdingId);
+        const prev = nonLegacyAllocByHolding.get(hid) || { qty: 0, costPaise: 0 };
+        prev.qty += Number(a.quantity) || 0;
+        prev.costPaise += toPaise(a.costAmount);
+        nonLegacyAllocByHolding.set(hid, prev);
+      }
+    }
+  }
+
   for (const h of holdings) {
-    const qty = Number(h.quantity) || 0;
+    const alloc = nonLegacyAllocByHolding.get(String(h._id)) || { qty: 0, costPaise: 0 };
+    const qty = (Number(h.quantity) || 0) + alloc.qty;
     const buyPrice = Number(h.buyPrice) || 0;
     const buyDate = toIstDateString(h.purchaseDate || h.createdAt);
-    buys.push({
-      date: buyDate,
-      qty,
-      buyPrice,
-      costPaise: qty * toPaise(buyPrice)
-    });
+    const costPaise = toPaise(h.investedAmount ?? (Number(h.quantity) || 0) * buyPrice) + alloc.costPaise;
 
-    if (h.status === 'sold' || h.isWithdrawn) {
+    if (qty > 0) {
+      buys.push({
+        date: buyDate,
+        qty,
+        buyPrice,
+        costPaise
+      });
+    }
+
+    if ((h.status === 'sold' || h.isWithdrawn) && Number(h.quantity) > 0 && !migratedHoldingIds.has(String(h._id))) {
       const sellPrice = Number(h.sellPrice ?? h.currentPrice) || 0;
       const saleDate = toIstDateString(h.withdrawnDate || h.updatedAt || h.createdAt);
-      const proceedsPaise = qty * toPaise(sellPrice);
-      const costPaise = qty * toPaise(buyPrice);
+      const proceedsPaise = (Number(h.quantity) || 0) * toPaise(sellPrice);
+      const legacyCostPaise = (Number(h.quantity) || 0) * toPaise(buyPrice);
       sales.push({
         date: saleDate,
-        qty,
+        qty: Number(h.quantity) || 0,
         sellPrice,
         buyPrice,
         proceedsPaise,
-        costPaise,
-        realisedPaise: proceedsPaise - costPaise
+        costPaise: legacyCostPaise,
+        realisedPaise: proceedsPaise - legacyCostPaise
       });
     }
+  }
+
+  for (const s of stockSales) {
+    const qty = Number(s.sharesSold) || 0;
+    const costPaise = toPaise(s.costOfShares);
+    const proceedsPaise = toPaise(s.netReceivable);
+    sales.push({
+      date: s.saleDate,
+      qty,
+      sellPrice: Number(s.sellPrice) || 0,
+      buyPrice: qty > 0 ? fromPaise(Math.round(costPaise / qty)) : 0,
+      proceedsPaise,
+      costPaise,
+      realisedPaise: toPaise(s.realisedPL)
+    });
   }
 
   buys.sort((a, b) => a.date.localeCompare(b.date));
@@ -129,7 +167,7 @@ const buildCompanyEvents = (holdings) => {
   return { buys, sales };
 };
 
-const getPositionAtDate = (events, dateStr) => {
+export const getPositionAtDate = (events, dateStr) => {
   let boughtQty = 0;
   let boughtCostPaise = 0;
   for (const b of events.buys) {
@@ -303,12 +341,15 @@ export const getCompaniesReportSummary = async (userId, { accountId = '', combin
   const combineBool = combine === true || combine === 'true';
 
   const holdingQuery = { userId };
+  const saleQuery = { userId };
   if (accountIds.length > 0) {
     holdingQuery.accountId = { $in: accountIds };
+    saleQuery.accountId = { $in: accountIds };
   }
 
-  const [holdings, accounts, prices] = await Promise.all([
+  const [holdings, stockSales, accounts, prices] = await Promise.all([
     StockHolding.find(holdingQuery).lean(),
+    StockSale.find(saleQuery).lean(),
     IpoAccount.find({ userId }).select('_id nickname brokerName').lean(),
     StockPriceHistory.find({ user: userId }).sort({ date: 1 }).lean()
   ]);
@@ -327,12 +368,23 @@ export const getCompaniesReportSummary = async (userId, { accountId = '', combin
         company: h.stockName.trim(),
         normalizedCompany: normCompany,
         accountIds: new Set(),
-        holdings: []
+        holdings: [],
+        sales: []
       });
     }
     const g = groups.get(groupKey);
     g.accountIds.add(accIdStr);
     g.holdings.push(h);
+  }
+
+  for (const s of stockSales) {
+    const normCompany = (s.normalizedCompany || s.companyName || '').trim().toLowerCase();
+    if (!normCompany) continue;
+    const accIdStr = String(s.accountId);
+    const groupKey = !combineBool || accountIds.length > 0 ? `${normCompany}::${accIdStr}` : normCompany;
+    if (groups.has(groupKey)) {
+      groups.get(groupKey).sales.push(s);
+    }
   }
 
   const pricesByCompany = new Map();
@@ -346,7 +398,7 @@ export const getCompaniesReportSummary = async (userId, { accountId = '', combin
   const summaries = [];
 
   for (const [groupKey, group] of groups.entries()) {
-    const events = buildCompanyEvents(group.holdings);
+    const events = buildCompanyEvents(group.holdings, group.sales);
     const firstMonth = events.buys[0]?.date.slice(0, 7) || todayMonth;
     const companyPrices = pricesByCompany.get(group.normalizedCompany) || [];
     const { summary } = computeMonthlyRowsForCompany(events, companyPrices, firstMonth, todayMonth);
@@ -413,8 +465,9 @@ const fetchCompanyData = async (userId, companyName, accountIds = []) => {
     stockName: { $regex: new RegExp(`^${escaped}$`, 'i') }
   };
 
-  const [allCompanyHoldings, prices, userAccounts] = await Promise.all([
+  const [allCompanyHoldings, allCompanySales, prices, userAccounts] = await Promise.all([
     StockHolding.find(allHoldingsQuery).lean(),
+    StockSale.find({ userId, normalizedCompany: cleanCompany.toLowerCase() }).lean(),
     StockPriceHistory.find({ user: userId, normalizedCompany: cleanCompany.toLowerCase() })
       .sort({ date: 1 })
       .lean(),
@@ -436,9 +489,13 @@ const fetchCompanyData = async (userId, companyName, accountIds = []) => {
     accountIds.length > 0
       ? allCompanyHoldings.filter((h) => accountIds.includes(String(h.accountId)))
       : allCompanyHoldings;
+  const filteredSales =
+    accountIds.length > 0
+      ? allCompanySales.filter((s) => accountIds.includes(String(s.accountId)))
+      : allCompanySales;
 
   const canonicalCompany = allCompanyHoldings[0]?.stockName || cleanCompany;
-  const events = buildCompanyEvents(filteredHoldings);
+  const events = buildCompanyEvents(filteredHoldings, filteredSales);
 
   let accountLabel = 'All accounts (combined)';
   let accountFilePart = 'All_accounts';
@@ -459,6 +516,7 @@ const fetchCompanyData = async (userId, companyName, accountIds = []) => {
     events,
     prices,
     filteredHoldings,
+    filteredSales,
     availableAccounts,
     accMap,
     accountLabel,
@@ -473,6 +531,7 @@ export const getCompanyMonthReport = async (userId, query = {}) => {
     events,
     prices,
     filteredHoldings,
+    filteredSales,
     availableAccounts,
     accMap,
     accountLabel,
@@ -500,7 +559,8 @@ export const getCompanyMonthReport = async (userId, query = {}) => {
   if (accountIds.length !== 1 && byAccountMap.size > 0) {
     for (const [aid, accHoldings] of byAccountMap.entries()) {
       const accObj = accMap.get(aid);
-      const accEvents = buildCompanyEvents(accHoldings);
+      const accSales = (filteredSales || []).filter((s) => String(s.accountId) === aid);
+      const accEvents = buildCompanyEvents(accHoldings, accSales);
       const accPos = getPositionAtDate(accEvents, '9999-12-31');
       const accMonthly = computeMonthlyRowsForCompany(accEvents, prices, fromMonth, toMonth);
       const lastPrice = prices.length > 0 ? prices[prices.length - 1].price : null;

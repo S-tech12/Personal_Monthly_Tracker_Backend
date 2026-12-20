@@ -40,6 +40,18 @@ import {
   downloadCompanyReportPdf,
   emailCompanyReportHandler
 } from '../controllers/stockAccount.controller.js';
+import {
+  listStockSales,
+  createStockSale,
+  editStockSale,
+  deleteStockSale,
+  withdrawSaleProceeds,
+  bulkWithdrawSaleProceeds,
+  reverseSaleWithdrawal,
+  downloadSoldSharesPdf,
+  emailSoldSharesReport,
+  getAccountLedger
+} from '../controllers/stockSale.controller.js';
 import { emailReportRateLimiter } from '../middlewares/rateLimiter.middleware.js';
 import {
   upsertTodayReturns,
@@ -56,6 +68,11 @@ import {
   getFinalStatement,
   downloadFinalStatementPdf
 } from '../controllers/finalStatement.controller.js';
+import {
+  getProfitLossSummary,
+  downloadProfitLossPdf,
+  emailProfitLossReport
+} from '../controllers/profitLossSummary.controller.js';
 import { protect } from '../middlewares/auth.middleware.js';
 
 const router = Router();
@@ -87,7 +104,17 @@ router.delete('/applications/:id', protect, deleteApplication);
 router.put('/applications/:id/status', protect, updateStatus);
 
 // Stock Accounts & Holdings
+router.get('/accounts/:id/ledger', protect, getAccountLedger);
 router.get('/stock-accounts', protect, getStockAccounts);
+router.get('/stock-accounts/sales', protect, listStockSales);
+router.post('/stock-accounts/sales', protect, createStockSale);
+router.put('/stock-accounts/sales/:id', protect, editStockSale);
+router.delete('/stock-accounts/sales/:id', protect, deleteStockSale);
+router.post('/stock-accounts/sales/bulk-withdraw', protect, bulkWithdrawSaleProceeds);
+router.post('/stock-accounts/sales/:id/withdraw', protect, withdrawSaleProceeds);
+router.post('/stock-accounts/sales/:id/reverse-withdrawal', protect, reverseSaleWithdrawal);
+router.get('/stock-accounts/sales/pdf', protect, downloadSoldSharesPdf);
+router.post('/stock-accounts/sales/email', protect, emailReportRateLimiter, emailSoldSharesReport);
 router.post('/stock-accounts/prices', protect, upsertCompanyPrice);
 router.get('/stock-accounts/company-report/summary', protect, getCompaniesSummaryReport);
 router.get('/stock-accounts/company-report/monthly', protect, getCompanyMonthWiseReport);
@@ -115,6 +142,11 @@ router.post('/monthly-report/email', protect, emailMonthlyReport);
 // Final Statement of Account
 router.get('/final-statement', protect, getFinalStatement);
 router.get('/final-statement/pdf', protect, downloadFinalStatementPdf);
+
+// Profit & Loss Summary
+router.get('/profit-loss-summary', protect, getProfitLossSummary);
+router.get('/profit-loss-summary/pdf', protect, downloadProfitLossPdf);
+router.post('/profit-loss-summary/email', protect, emailReportRateLimiter, emailProfitLossReport);
 
 export default router;
 
