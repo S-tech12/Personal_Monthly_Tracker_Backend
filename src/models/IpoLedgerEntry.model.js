@@ -17,7 +17,7 @@ const ipoLedgerEntrySchema = new mongoose.Schema(
     applicationId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'IpoApplication',
-      required: true,
+      required: false,
       index: true
     },
     ipoName: {
@@ -27,7 +27,7 @@ const ipoLedgerEntrySchema = new mongoose.Schema(
     },
     type: {
       type: String,
-      enum: ['IPO allotment', 'IPO block released'],
+      enum: ['IPO allotment', 'IPO block released', 'IPO balance correction'],
       required: true
     },
     amount: {

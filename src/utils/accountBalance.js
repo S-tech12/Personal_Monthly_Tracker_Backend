@@ -167,19 +167,6 @@ export const reconcileAllAccounts = async ({ userId = null, logErrors = true } =
         return s + toPaise(amt);
       }, 0);
 
-    const releasedAppsPaise = apps
-      .filter((a) => a.status === 'partly_allotted' || a.status === 'not_allotted')
-      .reduce((s, a) => {
-        const appliedAmt = Number(a.appliedAmount) > 0 ? Number(a.appliedAmount) : Number(a.amountBlocked) || 0;
-        const amt =
-          Number(a.releasedAmount) > 0
-            ? Number(a.releasedAmount)
-            : a.status === 'not_allotted'
-              ? appliedAmt
-              : 0;
-        return s + toPaise(amt);
-      }, 0);
-
     // Stock withdrawals already log a Credit Expense ("(Stock Withdrawal)"), so avoid double-counting them
     const nonExpenseSaleProceedsPaise = holdings
       .filter((h) => (h.status === 'sold' || h.isWithdrawn) && Number(h.currentValue) > 0)
@@ -198,7 +185,6 @@ export const reconcileAllAccounts = async ({ userId = null, logErrors = true } =
         creditsPaise -
         (debitsPaise - legacyIpoDebitExpensesPaise) -
         allottedAppsPaise +
-        releasedAppsPaise +
         nonExpenseSaleProceedsPaise
       : null;
 

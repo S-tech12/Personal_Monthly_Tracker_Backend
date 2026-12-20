@@ -558,18 +558,8 @@ export const bulkUpdateResults = async (userId, updates) => {
             : prevStatus === 'allotted'
               ? appliedAmount
               : 0;
-        const prevReleasedAmount =
-          Number(app.releasedAmount) > 0
-            ? Number(app.releasedAmount)
-            : prevStatus === 'not_allotted'
-              ? appliedAmount
-              : Math.max(0, appliedAmount - prevAllottedAmount);
         const prevAllottedPaise = toPaise(prevAllottedAmount);
-        const prevReleasedPaise = toPaise(prevReleasedAmount);
-        account.balance = Math.max(
-          0,
-          fromPaise(toPaise(account.balance) + prevAllottedPaise - prevReleasedPaise)
-        );
+        account.balance = fromPaise(toPaise(account.balance) + prevAllottedPaise);
 
         const prevLedgerQuery = IpoLedgerEntry.find({ applicationId: app._id, userId }).lean();
         if (session) prevLedgerQuery.session(session);
@@ -596,15 +586,12 @@ export const bulkUpdateResults = async (userId, updates) => {
             ? 'partly_allotted'
             : 'not_allotted';
 
-      // Update account balances: deduct allottedAmount and add releasedAmount
+      // Update account balances: lift block and deduct allottedAmount ONLY
       if (prevStatus === 'applied') {
         const currentBlockedPaise = await getEffectiveAccountBlockedPaise(userId, account._id, session);
         account.blocked = Math.max(0, fromPaise(currentBlockedPaise - appliedAmountPaise));
       }
-      account.balance = Math.max(
-        0,
-        fromPaise(toPaise(account.balance) - allottedAmountPaise + releasedAmountPaise)
-      );
+      account.balance = Math.max(0, fromPaise(toPaise(account.balance) - allottedAmountPaise));
 
       registerRollback(async () => {
         await IpoAccount.updateOne(
