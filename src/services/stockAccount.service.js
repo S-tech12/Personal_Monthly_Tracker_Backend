@@ -88,7 +88,7 @@ const computeTotals = (holdings) => {
 export const getStockAccountsSummary = async (userId) => {
   const [accounts, holdings] = await Promise.all([
     getEnrichedIpoAccounts(userId),
-    StockHolding.find({ userId, status: 'holding' }).sort({ purchaseDate: -1, createdAt: -1 }).lean()
+    StockHolding.find({ userId, status: 'holding', quantity: { $gt: 0 } }).sort({ purchaseDate: -1, createdAt: -1 }).lean()
   ]);
 
   return accounts.map((acc) => {
@@ -105,6 +105,7 @@ export const getStockAccountsSummary = async (userId) => {
       totalBalance: acc.totalBalance,
       blockedAmount: acc.blockedAmount,
       freeAmount: acc.freeAmount,
+      pendingProceeds: acc.pendingProceeds || 0,
       lastVerifiedAt: acc.lastVerifiedAt,
       ...metrics,
       holdings: accHoldings.map((h) => ({
@@ -126,7 +127,7 @@ export const getStockAccountDetail = async (userId, accountId) => {
     throw createHttpError(404, 'Account not found');
   }
 
-  const holdings = await StockHolding.find({ userId, accountId, status: 'holding' })
+  const holdings = await StockHolding.find({ userId, accountId, status: 'holding', quantity: { $gt: 0 } })
     .sort({ purchaseDate: -1, createdAt: -1 })
     .lean();
 
@@ -141,6 +142,7 @@ export const getStockAccountDetail = async (userId, accountId) => {
     totalBalance: account.totalBalance,
     blockedAmount: account.blockedAmount,
     freeAmount: account.freeAmount,
+    pendingProceeds: account.pendingProceeds || 0,
     lastVerifiedAt: account.lastVerifiedAt,
     ...metrics,
     holdings: holdings.map((h) => ({

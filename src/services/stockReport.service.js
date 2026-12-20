@@ -4,9 +4,11 @@ import dayjs from 'dayjs';
 import User from '../models/User.model.js';
 import IpoAccount from '../models/IpoAccount.model.js';
 import StockHolding from '../models/StockHolding.model.js';
+import StockSale from '../models/StockSale.model.js';
 import { transporter } from '../config/mailer.js';
 import { createNotification } from './notification.service.js';
 import { getFinalStatementData, drawFinalStatementPage } from './finalStatement.service.js';
+import { toIstDateString } from './stockAccount.service.js';
 
 const FONT_CANDIDATES = [
   { regular: 'C:\\Windows\\Fonts\\segoeui.ttf', bold: 'C:\\Windows\\Fonts\\segoeuib.ttf' },
@@ -219,7 +221,7 @@ export const generateStockReportPdfBuffer = async (
         let holdingInvested = 0;
         let holdingCurrentValue = 0;
 
-        if (acc.holdings.length === 0) {
+        if (acc.holdings.length === 0 && (!acc.sales || acc.sales.length === 0)) {
           y = drawTableRow(
             doc,
             y,
@@ -228,7 +230,9 @@ export const generateStockReportPdfBuffer = async (
             { rowHeight: 22, bgColor: COLORS.rowAlt, fontName: 'Regular', fontSize: 7.5 }
           );
         } else {
-          acc.holdings.forEach((h, idx) => {
+          // 1. Unsold holdings (only unsold shares count toward holdingInvested & holdingCurrentValue)
+          const activeHoldings = acc.holdings.filter((h) => h.status === 'holding' && Number(h.quantity) > 0 && !h.isWithdrawn);
+          activeHoldings.forEach((h, idx) => {
             if (y + 22 > pageBottomLimit - 105) {
               doc.addPage({ size: 'A4', layout: 'landscape', margin: 28 });
               y = 28;
@@ -243,10 +247,7 @@ export const generateStockReportPdfBuffer = async (
 
             const qty = Number(h.quantity) || 0;
             const ipoPrice = Number(h.buyPrice) || 0;
-            const isWithdrawn = Boolean(h.isWithdrawn || h.status === 'sold');
-            const currentPrice = isWithdrawn
-              ? Number(h.sellPrice ?? h.currentPrice) || 0
-              : Number(h.currentPrice) || 0;
+            const currentPrice = Number(h.currentPrice) || 0;
 
             const rowInvested = ipoPrice * qty;
             const rowReturn = currentPrice * qty;
@@ -256,14 +257,8 @@ export const generateStockReportPdfBuffer = async (
             totalInvested += rowInvested;
             totalReturn += rowReturn;
             netProfit += rowNetProfit;
-
-            if (isWithdrawn) {
-              withdrawnInvested += rowInvested;
-              withdrawnReceived += rowReturn;
-            } else {
-              holdingInvested += rowInvested;
-              holdingCurrentValue += rowReturn;
-            }
+            holdingInvested += rowInvested;
+            holdingCurrentValue += rowReturn;
 
             const rowColor = idx % 2 === 1 ? COLORS.rowAlt : null;
             const plPerShareColor = plPerShare >= 0 ? COLORS.profit : COLORS.loss;
@@ -284,9 +279,65 @@ export const generateStockReportPdfBuffer = async (
                 formatINR(rowInvested),
                 formatINR(rowReturn),
                 { text: formatINR(rowNetProfit, true), color: netProfitColor },
-                isWithdrawn ? 'Yes' : 'No',
-                isWithdrawn ? formatINR(currentPrice) : '-',
-                isWithdrawn && h.withdrawnDate ? dayjs(h.withdrawnDate).format('DD MMM YY') : '-'
+                'Holding',
+                '-',
+                '-'
+              ],
+              { rowHeight: 20, bgColor: rowColor, fontName: 'Regular', fontSize: 7.3 }
+            );
+          });
+
+          // 2. Sold shares from StockSale (uses netReceivable, saleDate, proceeds status)
+          (acc.sales || []).forEach((s, sIdx) => {
+            if (y + 22 > pageBottomLimit - 105) {
+              doc.addPage({ size: 'A4', layout: 'landscape', margin: 28 });
+              y = 28;
+              y = drawTableRow(
+                doc,
+                y,
+                accountColumns,
+                accountColumns.map((c) => c.label),
+                { rowHeight: 24, bgColor: COLORS.headerBg, fontName: 'Bold', fontSize: 7.2, isHeader: true }
+              );
+            }
+            const qty = Number(s.sharesSold) || 0;
+            const cost = Number(s.costOfShares) || 0;
+            const netRecv = Number(s.netReceivable) || 0;
+            const pl = Number(s.realisedPL) || 0;
+            const buyPerShare = qty > 0 ? cost / qty : 0;
+            const plPerShare = qty > 0 ? pl / qty : 0;
+            const statusLabel =
+              s.status === 'withdrawn'
+                ? 'Withdrawn'
+                : s.status === 'partly_withdrawn'
+                  ? 'Partly Withdrawn'
+                  : 'Pending';
+
+            totalInvested += cost;
+            totalReturn += netRecv;
+            netProfit += pl;
+            withdrawnInvested += cost;
+            withdrawnReceived += netRecv;
+
+            const rowColor = (activeHoldings.length + sIdx) % 2 === 1 ? COLORS.rowAlt : null;
+            y = drawTableRow(
+              doc,
+              y,
+              accountColumns,
+              [
+                activeHoldings.length + sIdx + 1,
+                s.saleDate ? dayjs(s.saleDate).format('DD MMM YY') : '-',
+                s.companyName,
+                qty,
+                formatINR(buyPerShare),
+                formatINR(s.sellPrice),
+                { text: formatINR(plPerShare, true), color: plPerShare >= 0 ? COLORS.profit : COLORS.loss },
+                formatINR(cost),
+                formatINR(netRecv),
+                { text: formatINR(pl, true), color: pl >= 0 ? COLORS.profit : COLORS.loss },
+                statusLabel,
+                formatINR(netRecv),
+                s.saleDate ? dayjs(s.saleDate).format('DD MMM YY') : '-'
               ],
               { rowHeight: 20, bgColor: rowColor, fontName: 'Regular', fontSize: 7.3 }
             );
@@ -329,11 +380,11 @@ export const generateStockReportPdfBuffer = async (
         const holdingPL = holdingCurrentValue - holdingInvested;
         const boxWidth = 382;
 
-        drawSummaryBox(doc, 28, y, boxWidth, 'Withdrawn Shares', [
-          { label: '(a) Invested in these shares', value: formatINR(withdrawnInvested) },
-          { label: '(b) Amount received', value: formatINR(withdrawnReceived) },
+        drawSummaryBox(doc, 28, y, boxWidth, 'Sold Shares (Net Receivable)', [
+          { label: '(a) Cost of sold shares', value: formatINR(withdrawnInvested) },
+          { label: '(b) Net receivable (after charges)', value: formatINR(withdrawnReceived) },
           {
-            label: '(c) Profit/Loss earned (received - invested)',
+            label: '(c) Realised Profit/Loss (net - cost)',
             value: formatINR(withdrawnPL, true),
             color: withdrawnPL >= 0 ? COLORS.profit : COLORS.loss
           }
@@ -488,18 +539,28 @@ export const generateAndEmailStockReport = async (userId, options = {}) => {
     periodLabel = `Current Month (${dayjs().format('MMM YYYY')})`;
   }
 
-  const [accounts, holdings, finalStatementData] = await Promise.all([
+  const startStr = toIstDateString(startDate);
+  const endStr = toIstDateString(endDate);
+
+  const [accounts, holdings, sales, finalStatementData] = await Promise.all([
     IpoAccount.find({ userId }).sort({ createdAt: -1 }).lean(),
     StockHolding.find({
       userId,
+      status: 'holding',
+      quantity: { $gt: 0 },
       $or: [
         { purchaseDate: { $gte: startDate, $lte: endDate } },
         { purchaseDate: { $exists: false }, createdAt: { $gte: startDate, $lte: endDate } },
-        { purchaseDate: null, createdAt: { $gte: startDate, $lte: endDate } },
-        { isWithdrawn: true, withdrawnDate: { $gte: startDate, $lte: endDate } }
+        { purchaseDate: null, createdAt: { $gte: startDate, $lte: endDate } }
       ]
     })
       .sort({ purchaseDate: 1, createdAt: 1 })
+      .lean(),
+    StockSale.find({
+      userId,
+      saleDate: { $gte: startStr, $lte: endStr }
+    })
+      .sort({ saleDate: 1, createdAt: 1 })
       .lean(),
     getFinalStatementData(userId, { includeCash: true })
   ]);
@@ -517,7 +578,8 @@ export const generateAndEmailStockReport = async (userId, options = {}) => {
       nickname: acc.nickname,
       brokerName: acc.brokerName,
       balance: Number(acc.balance) || 0,
-      holdings: holdings.filter((h) => String(h.accountId) === accId)
+      holdings: holdings.filter((h) => String(h.accountId) === accId),
+      sales: sales.filter((s) => String(s.accountId) === accId)
     };
   });
 

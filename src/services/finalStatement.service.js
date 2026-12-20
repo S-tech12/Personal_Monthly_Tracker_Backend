@@ -3,7 +3,8 @@ import PDFDocument from 'pdfkit';
 import dayjs from 'dayjs';
 import User from '../models/User.model.js';
 import StockHolding from '../models/StockHolding.model.js';
-import { getEnrichedIpoAccounts } from '../utils/accountBalance.js';
+import StockSale from '../models/StockSale.model.js';
+import { getEnrichedIpoAccounts, toPaise, fromPaise } from '../utils/accountBalance.js';
 
 const FONT_CANDIDATES = [
   { regular: 'C:\\Windows\\Fonts\\segoeui.ttf', bold: 'C:\\Windows\\Fonts\\segoeuib.ttf' },
@@ -50,17 +51,22 @@ export const getFinalStatementData = async (userId, { asOn, includeCash = true }
   const includeCashBool = includeCash !== false && includeCash !== 'false';
   const asOnEnd = dayjs(effectiveAsOn).endOf('day').toDate();
 
-  const [accounts, heldStocks] = await Promise.all([
+  const [accounts, heldStocks, sales] = await Promise.all([
     getEnrichedIpoAccounts(userId),
     StockHolding.find({
       userId,
       status: 'holding',
+      quantity: { $gt: 0 },
       isWithdrawn: { $ne: true },
       $or: [
         { purchaseDate: { $lte: asOnEnd } },
         { purchaseDate: { $exists: false }, createdAt: { $lte: asOnEnd } },
         { purchaseDate: null, createdAt: { $lte: asOnEnd } }
       ]
+    }).lean(),
+    StockSale.find({
+      userId,
+      saleDate: { $lte: effectiveAsOn }
     }).lean()
   ]);
 
@@ -79,6 +85,7 @@ export const getFinalStatementData = async (userId, { asOn, includeCash = true }
         brokerName: acc.brokerName,
         isCashAccount: true,
         amountInBank,
+        pendingProceeds: 0,
         investedInStock: 0,
         profitLoss: 0,
         finalAmount: amountInBank,
@@ -86,6 +93,19 @@ export const getFinalStatementData = async (userId, { asOn, includeCash = true }
       });
       continue;
     }
+
+    const accSales = sales.filter((s) => String(s.accountId) === accId);
+    const pendingProceedsPaise = accSales.reduce((sum, s) => {
+      const netP = toPaise(s.netReceivable);
+      if (s.isLegacyMigrated) {
+        return sum + toPaise(s.pendingAmount);
+      }
+      const withdrawnUpToAsOn = (s.withdrawals || [])
+        .filter((w) => w.date <= effectiveAsOn)
+        .reduce((ws, w) => ws + toPaise(w.amount), 0);
+      return sum + Math.max(0, netP - withdrawnUpToAsOn);
+    }, 0);
+    const pendingProceeds = fromPaise(pendingProceedsPaise);
 
     const accStocks = heldStocks.filter((h) => String(h.accountId) === accId);
     let investedInStock = 0;
@@ -112,7 +132,9 @@ export const getFinalStatementData = async (userId, { asOn, includeCash = true }
     }
 
     const profitLoss = currentValue - investedInStock;
-    const finalAmount = amountInBank + investedInStock + profitLoss;
+    const finalAmount = fromPaise(
+      toPaise(amountInBank) + pendingProceedsPaise + toPaise(investedInStock) + toPaise(profitLoss)
+    );
 
     mainRows.push({
       accountId: accId,
@@ -120,6 +142,7 @@ export const getFinalStatementData = async (userId, { asOn, includeCash = true }
       brokerName: acc.brokerName,
       isCashAccount: false,
       amountInBank,
+      pendingProceeds,
       investedInStock,
       profitLoss,
       finalAmount,
@@ -131,12 +154,13 @@ export const getFinalStatementData = async (userId, { asOn, includeCash = true }
 
   const totals = rows.reduce(
     (tot, r) => ({
-      amountInBank: tot.amountInBank + r.amountInBank,
-      investedInStock: tot.investedInStock + r.investedInStock,
-      profitLoss: tot.profitLoss + r.profitLoss,
-      finalAmount: tot.finalAmount + r.finalAmount
+      amountInBank: fromPaise(toPaise(tot.amountInBank) + toPaise(r.amountInBank)),
+      pendingProceeds: fromPaise(toPaise(tot.pendingProceeds) + toPaise(r.pendingProceeds || 0)),
+      investedInStock: fromPaise(toPaise(tot.investedInStock) + toPaise(r.investedInStock)),
+      profitLoss: fromPaise(toPaise(tot.profitLoss) + toPaise(r.profitLoss)),
+      finalAmount: fromPaise(toPaise(tot.finalAmount) + toPaise(r.finalAmount))
     }),
-    { amountInBank: 0, investedInStock: 0, profitLoss: 0, finalAmount: 0 }
+    { amountInBank: 0, pendingProceeds: 0, investedInStock: 0, profitLoss: 0, finalAmount: 0 }
   );
 
   return {
@@ -169,11 +193,12 @@ export const drawFinalStatementPage = (doc, user, statementData, { addNewPage = 
 
   // Total width = 785
   const cols = [
-    { label: 'Account Name', width: 225, align: 'left' },
-    { label: 'Amount in Bank', width: 140, align: 'right' },
-    { label: 'Invested in Stock', width: 140, align: 'right' },
-    { label: 'Profit / Loss', width: 140, align: 'right' },
-    { label: 'Final Amount', width: 140, align: 'right' }
+    { label: 'Account Name', width: 185, align: 'left' },
+    { label: 'Amount in Bank', width: 120, align: 'right' },
+    { label: 'Invested in Stock', width: 120, align: 'right' },
+    { label: 'Pending Proceeds', width: 120, align: 'right' },
+    { label: 'Profit / Loss', width: 120, align: 'right' },
+    { label: 'Final Amount', width: 120, align: 'right' }
   ];
 
   const drawRow = (y, cells, opts = {}) => {
@@ -208,7 +233,7 @@ export const drawFinalStatementPage = (doc, user, statementData, { addNewPage = 
   );
 
   if (statementData.rows.length === 0) {
-    y = drawRow(y, ['No accounts found', fmt(0), fmt(0), fmt(0), fmt(0)], {
+    y = drawRow(y, ['No accounts found', fmt(0), fmt(0), fmt(0), fmt(0), fmt(0)], {
       h: 22,
       bg: '#f8fafc'
     });
@@ -225,6 +250,7 @@ export const drawFinalStatementPage = (doc, user, statementData, { addNewPage = 
           nameLabel,
           fmt(r.amountInBank),
           fmt(r.investedInStock),
+          fmt(r.pendingProceeds || 0),
           { text: fmt(r.profitLoss, true), color: r.profitLoss >= 0 ? '#16a34a' : '#dc2626' },
           fmt(r.finalAmount)
         ],
@@ -240,6 +266,7 @@ export const drawFinalStatementPage = (doc, user, statementData, { addNewPage = 
       'TOTAL',
       fmt(tot.amountInBank),
       fmt(tot.investedInStock),
+      fmt(tot.pendingProceeds || 0),
       { text: fmt(tot.profitLoss, true), color: tot.profitLoss >= 0 ? '#16a34a' : '#dc2626' },
       fmt(tot.finalAmount)
     ],
