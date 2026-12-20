@@ -52,12 +52,13 @@ export const setOverallLimit = async (req, res, next) => {
 export const upsertCategoryBudget = async (req, res, next) => {
   try {
     // first fetch the data from request body
-    const { category, monthlyLimit, currency } = req.body;
+    const { category, categoryId, monthlyLimit, currency } = req.body;
     const errors = {};
 
-    if (category === undefined || category === null || typeof category !== 'string' || category.trim() === '') {
+    const hasCategoryId = categoryId !== undefined && categoryId !== null && String(categoryId).trim() !== '';
+    if (!hasCategoryId && (category === undefined || category === null || typeof category !== 'string' || category.trim() === '')) {
       errors.category = 'Category is required';
-    } else {
+    } else if (typeof category === 'string') {
       req.body.category = category.trim();
     }
 

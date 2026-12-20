@@ -90,6 +90,7 @@ const stockHoldingSchema = new mongoose.Schema(
 );
 
 stockHoldingSchema.index({ userId: 1, accountId: 1, createdAt: -1 });
+stockHoldingSchema.index({ userId: 1, accountId: 1, stockName: 1, purchaseDate: 1 });
 
 const StockHolding =
   mongoose.models.StockHolding || mongoose.model('StockHolding', stockHoldingSchema);

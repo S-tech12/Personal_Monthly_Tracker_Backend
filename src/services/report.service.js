@@ -43,7 +43,42 @@ export const getExpensesGroupedByDay = async (targetUserIds, startDate, endDate)
       }
     },
 
-    // i am not aware about this i mean what it does from here
+    {
+      $lookup: {
+        from: 'categories',
+        localField: 'categoryId',
+        foreignField: '_id',
+        as: 'catDoc'
+      }
+    },
+    {
+      $unwind: {
+        path: '$catDoc',
+        preserveNullAndEmptyArrays: true
+      }
+    },
+    {
+      $lookup: {
+        from: 'subcategories',
+        localField: 'subcategoryId',
+        foreignField: '_id',
+        as: 'subDoc'
+      }
+    },
+    {
+      $unwind: {
+        path: '$subDoc',
+        preserveNullAndEmptyArrays: true
+      }
+    },
+    {
+      $addFields: {
+        category: { $ifNull: ['$catDoc.name', '$category'] },
+        categoryArchived: { $ifNull: ['$catDoc.isArchived', false] },
+        subcategory: { $ifNull: ['$subDoc.name', '$subcategory'] },
+        subcategoryArchived: { $ifNull: ['$subDoc.isArchived', false] }
+      }
+    },
     {
       $unwind: {
         path: '$addedBy',
@@ -137,8 +172,8 @@ export const generateReportPdfBuffer = (user, groupedExpenses, periodLabel, perP
       doc.on('data', buffers.push.bind(buffers));
       doc.on('end', () => resolve(Buffer.concat(buffers)));
 
-      const colX = { index: 50, type: 90, title: 190, amount: 440 };
-      const colW = { index: 40, type: 100, title: 250, amount: 105 };
+      const colX = { index: 50, cat: 80, sub: 165, title: 250, amount: 445 };
+      const colW = { index: 30, cat: 85, sub: 85, title: 195, amount: 100 };
 
       // Helper to generate a header banner
       const generateHeader = () => {
@@ -159,7 +194,8 @@ export const generateReportPdfBuffer = (user, groupedExpenses, periodLabel, perP
         doc.fill('#0f172a').font('Helvetica-Bold').fontSize(10);
         const y = doc.y + 7;
         doc.text('#', colX.index, y, { width: colW.index });
-        doc.text('Category', colX.type, y, { width: colW.type });
+        doc.text('Category', colX.cat, y, { width: colW.cat });
+        doc.text('Subcategory', colX.sub, y, { width: colW.sub });
         doc.text('Title', colX.title, y, { width: colW.title });
         doc.text('Amount', colX.amount, y, { width: colW.amount, align: 'right' });
         doc.y += 20;
@@ -205,8 +241,13 @@ export const generateReportPdfBuffer = (user, groupedExpenses, periodLabel, perP
 
               const y = doc.y + 5;
               doc.fill('#334155').font('Helvetica').fontSize(10);
+              const catLabel = exp.categoryArchived ? `${exp.category} (archived)` : exp.category;
+              const subLabel = exp.subcategory
+                ? (exp.subcategoryArchived ? `${exp.subcategory} (archived)` : exp.subcategory)
+                : '-';
               doc.text(rowIndex.toString(), colX.index, y, { width: colW.index });
-              doc.text(exp.category, colX.type, y, { width: colW.type });
+              doc.text(catLabel, colX.cat, y, { width: colW.cat, ellipsis: true });
+              doc.text(subLabel, colX.sub, y, { width: colW.sub, ellipsis: true });
               
               let titleText = exp.title;
               if (exp.addedBy && exp.addedBy._id && exp.addedBy._id.toString() !== user._id.toString()) {

@@ -1,8 +1,68 @@
 import mongoose from 'mongoose';
 import IpoAccount from '../models/IpoAccount.model.js';
 import StockHolding from '../models/StockHolding.model.js';
+import StockPriceHistory from '../models/StockPriceHistory.model.js';
 import Expense from '../models/Expense.model.js';
 import { getEnrichedIpoAccounts } from '../utils/accountBalance.js';
+
+export const toIstDateString = (dateInput = new Date()) => {
+  if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
+    return dateInput.trim();
+  }
+  const dt = dateInput instanceof Date ? dateInput : new Date(dateInput || Date.now());
+  if (Number.isNaN(dt.getTime())) {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date());
+  }
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(dt);
+};
+
+export const upsertStockPriceHistory = async (userId, company, dateInput, price) => {
+  const cleanCompany = typeof company === 'string' ? company.trim() : '';
+  if (!cleanCompany) throw createHttpError(400, 'Company name is required');
+  const numPrice = Number(price);
+  if (!Number.isFinite(numPrice) || numPrice < 0) {
+    throw createHttpError(400, 'Price must be 0 or greater');
+  }
+
+  const dateStr = toIstDateString(dateInput);
+  const normalizedCompany = cleanCompany.toLowerCase();
+
+  const record = await StockPriceHistory.findOneAndUpdate(
+    { user: userId, normalizedCompany, date: dateStr },
+    { $set: { company: cleanCompany, price: numPrice } },
+    { upsert: true, returnDocument: 'after', runValidators: true }
+  );
+
+  // Sync currentPrice on active holdings from the latest price history record
+  const latest = await StockPriceHistory.findOne({ user: userId, normalizedCompany })
+    .sort({ date: -1 })
+    .lean();
+
+  if (latest) {
+    const activeHoldings = await StockHolding.find({
+      userId,
+      status: 'holding',
+      stockName: { $regex: new RegExp(`^${cleanCompany.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+    });
+    for (const h of activeHoldings) {
+      h.currentPrice = latest.price;
+      h.currentValue = h.quantity * latest.price;
+      await h.save();
+    }
+  }
+
+  return record;
+};
 
 const createHttpError = (statusCode, message) => {
   const err = new Error(message);
@@ -143,6 +203,10 @@ export const createStockHolding = async (userId, data) => {
     notes: typeof notes === 'string' ? notes.trim() : ''
   });
 
+  if (currentPrice !== undefined && currentPrice !== '' && Number.isFinite(curr) && curr >= 0) {
+    await upsertStockPriceHistory(userId, stockName.trim(), data.priceDate || new Date(), curr);
+  }
+
   return holding;
 };
 
@@ -201,7 +265,16 @@ export const updateStockHolding = async (userId, holdingId, updates) => {
   existing.investedAmount = existing.quantity * existing.buyPrice;
   existing.currentValue = existing.quantity * existing.currentPrice;
 
-  return await existing.save();
+  const saved = await existing.save();
+  if (updates.currentPrice !== undefined) {
+    await upsertStockPriceHistory(
+      userId,
+      existing.stockName,
+      updates.priceDate || new Date(),
+      existing.currentPrice
+    );
+  }
+  return saved;
 };
 
 export const deleteStockHolding = async (userId, holdingId) => {
@@ -369,6 +442,8 @@ export const recordStockTransaction = async (userId, payload) => {
     source: 'manual',
     description: `Withdrew ${qty} share${qty > 1 ? 's' : ''} @ ₹${unitPrice} into ${account.nickname}`
   });
+
+  await upsertStockPriceHistory(userId, trimmedCompany, txDate, unitPrice);
 
   return { account, holding, expense: creditExpense, totalAmount, action, warnings };
 };

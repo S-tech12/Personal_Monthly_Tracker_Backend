@@ -171,7 +171,10 @@ export const getByDate = async (req, res, next) => {
     }
 
     // now this is the main function that will fetch the documents from the database based on the date...
-    const expenses = await getExpensesByDate(req.user._id, date);
+    const expenses = await getExpensesByDate(req.user._id, date, {
+      categoryId: req.query.categoryId,
+      subcategoryId: req.query.subcategoryId
+    });
 
     return res.status(200).json({
       success: true,
@@ -218,7 +221,10 @@ export const getCategoryBreakdown = async (req, res, next) => {
 export const getRecent = async (req, res, next) => {
   try {
     const limit = parseInt(req.query.limit, 10) || 10;
-    const expenses = await getRecentExpenses(req.user._id, limit);
+    const expenses = await getRecentExpenses(req.user._id, limit, {
+      categoryId: req.query.categoryId,
+      subcategoryId: req.query.subcategoryId
+    });
     return res.status(200).json({
       success: true,
       data: { expenses }
@@ -230,7 +236,10 @@ export const getRecent = async (req, res, next) => {
 
 export const getCurrentMonth = async (req, res, next) => {
   try {
-    const expenses = await getCurrentMonthExpenses(req.user._id);
+    const expenses = await getCurrentMonthExpenses(req.user._id, {
+      categoryId: req.query.categoryId,
+      subcategoryId: req.query.subcategoryId
+    });
     return res.status(200).json({ success: true, data: { expenses } });
   } catch (error) {
     next(error);

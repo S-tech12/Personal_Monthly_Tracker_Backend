@@ -5,10 +5,13 @@ const ipBuckets = new Map();
 export const createRateLimiter = ({
   windowMs = 5 * 60 * 1000,
   max = 20,
-  message = 'Too many requests, please try again later.'
+  message = 'Too many requests, please try again later.',
+  keyGenerator = null
 } = {}) => {
   return (req, res, next) => {
-    const key = req.ip || req.headers['x-forwarded-for'] || 'unknown';
+    const key = keyGenerator
+      ? keyGenerator(req)
+      : req.ip || req.headers['x-forwarded-for'] || 'unknown';
     const now = Date.now();
     const entries = (ipBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
 
@@ -32,4 +35,11 @@ export const webAuthnGeneralRateLimiter = createRateLimiter({
   windowMs: 5 * 60 * 1000,
   max: 30,
   message: 'Too many fingerprint management requests. Please wait a few minutes.'
+});
+
+export const emailReportRateLimiter = createRateLimiter({
+  windowMs: 60 * 60 * 1000,
+  max: 5,
+  keyGenerator: (req) => `email:${req.user?._id ? String(req.user._id) : req.ip || 'unknown'}`,
+  message: 'Email limit reached (max 5 report emails per hour). Please try again later.'
 });

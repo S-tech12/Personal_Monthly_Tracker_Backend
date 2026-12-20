@@ -32,8 +32,15 @@ import {
   updateStockHolding,
   deleteStockHolding,
   recordStockTransaction,
-  emailStockReport
+  emailStockReport,
+  upsertCompanyPrice,
+  getCompaniesSummaryReport,
+  getCompanyMonthWiseReport,
+  getCompanyDateWiseReport,
+  downloadCompanyReportPdf,
+  emailCompanyReportHandler
 } from '../controllers/stockAccount.controller.js';
+import { emailReportRateLimiter } from '../middlewares/rateLimiter.middleware.js';
 import {
   upsertTodayReturns,
   getTodayReturns,
@@ -81,6 +88,12 @@ router.put('/applications/:id/status', protect, updateStatus);
 
 // Stock Accounts & Holdings
 router.get('/stock-accounts', protect, getStockAccounts);
+router.post('/stock-accounts/prices', protect, upsertCompanyPrice);
+router.get('/stock-accounts/company-report/summary', protect, getCompaniesSummaryReport);
+router.get('/stock-accounts/company-report/monthly', protect, getCompanyMonthWiseReport);
+router.get('/stock-accounts/company-report/daily', protect, getCompanyDateWiseReport);
+router.get('/stock-accounts/company-report/pdf', protect, downloadCompanyReportPdf);
+router.post('/stock-accounts/company-report/email', protect, emailReportRateLimiter, emailCompanyReportHandler);
 router.post('/stock-accounts/email-report', protect, emailStockReport);
 router.post('/stock-accounts/transaction', protect, recordStockTransaction);
 router.post('/stock-accounts/holdings', protect, createStockHolding);

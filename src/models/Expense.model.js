@@ -15,6 +15,22 @@ const expenseSchema = new mongoose.Schema({
     type: String,
     required: [true, 'Category is required']
   },
+  categoryId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Category',
+    default: null,
+    index: true
+  },
+  subcategoryId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Subcategory',
+    default: null,
+    index: true
+  },
+  subcategory: {
+    type: String,
+    default: null
+  },
   amount: {
     type: Number,
     required: [true, 'Amount is required'],
@@ -77,6 +93,8 @@ const expenseSchema = new mongoose.Schema({
 
 // Compound index for optimizing queries filtering by user and date
 expenseSchema.index({ userId: 1, expenseDateTime: -1 });
+expenseSchema.index({ userId: 1, transactionDate: 1, categoryId: 1, subcategoryId: 1 });
+expenseSchema.index({ userId: 1, expenseDateTime: -1, categoryId: 1, subcategoryId: 1 });
 
 const Expense = mongoose.models.Expense || mongoose.model('Expense', expenseSchema);
 export default Expense;
