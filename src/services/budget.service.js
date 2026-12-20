@@ -5,6 +5,7 @@ import dayjs from 'dayjs';
 import mongoose from 'mongoose';
 import { familyService } from './family.service.js';
 import Family from '../models/Family.model.js';
+import Category from '../models/Category.model.js';
 
 export const setOverallLimit = async (userId, { currency, limit }) => {
 
@@ -33,17 +34,49 @@ export const setOverallLimit = async (userId, { currency, limit }) => {
   return user.overallMonthlyLimits;
 };
 
-export const upsertCategoryBudget = async (userId, { category, monthlyLimit, currency }) => {
-  // first it will check that is he head or not?
+export const upsertCategoryBudget = async (userId, { category, categoryId, monthlyLimit, currency }) => {
   const isHead = await familyService.isHeadUser(userId);
   if (!isHead) {
     throw new Error('Only the head of the family can edit budget limits');
   }
 
-  // then after it go and search in the budget model and then it will update document
+  let resolvedCat = null;
+  if (categoryId) {
+    if (!mongoose.Types.ObjectId.isValid(categoryId)) {
+      const err = new Error('Invalid category ID');
+      err.statusCode = 400;
+      throw err;
+    }
+    resolvedCat = await Category.findOne({ _id: categoryId, userId });
+    if (!resolvedCat) {
+      const err = new Error('Category not found');
+      err.statusCode = 404;
+      throw err;
+    }
+    if (resolvedCat.isArchived) {
+      const err = new Error(`Archived category "${resolvedCat.name}" cannot be used for a budget`);
+      err.statusCode = 400;
+      throw err;
+    }
+  } else if (category) {
+    resolvedCat = await Category.findOne({
+      userId,
+      normalizedName: String(category).trim().toLowerCase()
+    });
+  }
+
+  const catName = resolvedCat ? resolvedCat.name : String(category).trim();
+  const filter = resolvedCat ? { userId, categoryId: resolvedCat._id } : { userId, category: catName };
+  const updatePayload = {
+    category: catName,
+    categoryId: resolvedCat ? resolvedCat._id : null,
+    monthlyLimit,
+    currency
+  };
+
   const budget = await Budget.findOneAndUpdate(
-    { userId, category },
-    { monthlyLimit, currency },
+    filter,
+    updatePayload,
     { returnDocument: 'after', upsert: true }
   );
   return budget;
@@ -74,7 +107,7 @@ export const getBudgetOverview = async (userId) => {
   const overallLimits = budgetOwner ? (budgetOwner.overallMonthlyLimits || []) : [];
 
   // now from the budget model we need to find the document who's userId is budgetOwnerId
-  const categoryBudgets = await Budget.find({ userId: budgetOwnerId });
+  const categoryBudgets = await Budget.find({ userId: budgetOwnerId }).populate('categoryId', 'name isArchived');
 
   // we need to find the Ids of the family members from User model and it returns the array of the mongoDB id of the family members
   const visibleUserIds = await familyService.getVisibleUserIds(userId);
@@ -89,18 +122,17 @@ export const getBudgetOverview = async (userId) => {
   // it will calculate the category spending 
   const categorySpends = await Expense.aggregate([
     {
-      // first it will filter(match) the document where userid is in the family member's object id array and expenseDateTime is greter then start of month and less then end of month
       $match: {
         userId: { $in: objectIdVisibleIds },
         type: { $ne: 'Credit' },
         isWithdrawal: { $ne: true },
+        isDeleted: { $ne: true },
         expenseDateTime: { $gte: startOfMonth, $lte: endOfMonth }
       }
     },
-    // now it will group the document which has same category and same currency and at the end in the totalSpent += currentdocument.amount we can understand like that
     {
       $group: {
-        _id: { category: "$category", currency: "$currency" },
+        _id: { categoryId: "$categoryId", category: "$category", currency: "$currency" },
         totalSpent: { $sum: "$amount" }
       }
     }
@@ -128,16 +160,22 @@ export const getBudgetOverview = async (userId) => {
 
   // prepare category response
   const mappedCategoryBudgets = categoryBudgets.map(budget => {
+    const budgetCatId = budget.categoryId?._id ? String(budget.categoryId._id) : budget.categoryId ? String(budget.categoryId) : null;
+    const budgetCatName = budget.categoryId?.name || budget.category;
 
-    // first it will find the document in the records which we just create using aggregation and from there it will find the document where category and currency matching 
-    const spendRecord = categorySpends.find(s => s._id.category === budget.category && s._id.currency === budget.currency);
-    
-    // And from the category spend, if we found the document, then we will keep it's totalspent, otherwise it will be zero. 
-    const currentSpent = spendRecord ? spendRecord.totalSpent : 0;
-    
-    // And then we return the document with the category, monthly limit, the currency, and the current spend. And for is over limit, if the current spend is greater than budgeted or monthly limit, then it becomes a true, otherwise it becomes a false.
+    const currentSpent = categorySpends
+      .filter((s) => {
+        if (s._id.currency !== budget.currency) return false;
+        if (budgetCatId && s._id.categoryId) {
+          return String(s._id.categoryId) === budgetCatId;
+        }
+        return s._id.category === budgetCatName;
+      })
+      .reduce((sum, s) => sum + (Number(s.totalSpent) || 0), 0);
+
     return {
-      category: budget.category,
+      categoryId: budgetCatId,
+      category: budgetCatName,
       monthlyLimit: budget.monthlyLimit,
       currency: budget.currency,
       currentSpent,

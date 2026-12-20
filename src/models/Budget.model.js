@@ -11,6 +11,12 @@ const budgetSchema = new mongoose.Schema({
     type: String,
     required: [true, 'Category is required']
   },
+  categoryId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Category',
+    default: null,
+    index: true
+  },
   monthlyLimit: {
     type: Number,
     required: [true, 'Monthly limit is required'],
@@ -25,6 +31,10 @@ const budgetSchema = new mongoose.Schema({
 
 // Compound unique index so a user can't have duplicate budgets for the same category
 budgetSchema.index({ userId: 1, category: 1 }, { unique: true });
+budgetSchema.index(
+  { userId: 1, categoryId: 1 },
+  { unique: true, partialFilterExpression: { categoryId: { $type: 'objectId' } } }
+);
 
 const Budget = mongoose.models.Budget || mongoose.model('Budget', budgetSchema);
 export default Budget;

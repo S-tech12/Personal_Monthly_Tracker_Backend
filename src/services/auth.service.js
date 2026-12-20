@@ -3,6 +3,7 @@ import User from '../models/User.model.js';
 import RefreshToken from '../models/RefreshToken.model.js';
 import { createOtpRecord, verifyOtpRecord } from './otp.service.js';
 import { sendOtpEmail, sendNewPasswordEmail } from './email.service.js';
+import { ensureDefaultCategoriesForUser } from './category.service.js';
 import jwt from 'jsonwebtoken';
 
 export const ACCESS_TOKEN_MAX_AGE_MS = 15 * 60 * 1000; // 15 minutes
@@ -69,6 +70,7 @@ export const verifySignupOtp = async (email, otp) => {
 
   user.isVerified = true;
   await user.save();
+  await ensureDefaultCategoriesForUser(user._id);
   
   return true;
 };

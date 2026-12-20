@@ -7,6 +7,9 @@ import { parseExpenseFromText } from './gemini.service.js';
 import dayjs from 'dayjs';
 
 import User from '../models/User.model.js';
+import Category from '../models/Category.model.js';
+import Subcategory from '../models/Subcategory.model.js';
+import { ensureUncategorizedCategory } from './category.service.js';
 import { familyService } from './family.service.js';
 
 const createHttpError = (statusCode, message, data = null) => {
@@ -110,7 +113,11 @@ const validateExpenseItem = (item, source = 'voice') => {
     throw createHttpError(400, 'Transaction description/title is required');
   }
   const category = typeof item.category === 'string' ? item.category.trim() : '';
-  if (!category) {
+  const categoryId = item.categoryId ? String(item.categoryId).trim() : null;
+  const subcategoryId = item.subcategoryId ? String(item.subcategoryId).trim() : null;
+  const subcategory = typeof item.subcategory === 'string' ? item.subcategory.trim() : null;
+
+  if (!category && !categoryId) {
     throw createHttpError(400, 'Transaction category is required');
   }
   const amount = Number(item.amount);
@@ -142,6 +149,9 @@ const validateExpenseItem = (item, source = 'voice') => {
   return {
     title,
     category,
+    categoryId,
+    subcategoryId,
+    subcategory,
     amount,
     currency: item.currency || 'INR',
     type,
@@ -150,6 +160,111 @@ const validateExpenseItem = (item, source = 'voice') => {
     transactionDate: item.date || item.transactionDate || null,
     ipoAccountId,
     paymentMethod
+  };
+};
+
+const resolveCategoryRefs = async (userId, item, session, existingExpense = null) => {
+  // Credits (income) and withdrawals are not categorized under user expense categories
+  if (item.type === 'Credit' || item.isWithdrawal) {
+    return {
+      category: item.category || 'Other',
+      categoryId: null,
+      subcategoryId: null,
+      subcategory: null
+    };
+  }
+
+  if (item.categoryId) {
+    if (!mongoose.Types.ObjectId.isValid(item.categoryId)) {
+      throw createHttpError(400, 'Invalid category ID');
+    }
+    const catQ = Category.findOne({ _id: item.categoryId, userId });
+    if (session) catQ.session(session);
+    const cat = await catQ;
+    if (!cat) {
+      throw createHttpError(404, 'Category not found or does not belong to the user');
+    }
+    const isSameExistingCat = existingExpense && String(existingExpense.categoryId) === String(cat._id);
+    if (cat.isArchived && !isSameExistingCat) {
+      throw createHttpError(400, `Archived category "${cat.name}" cannot be used for new expenses`);
+    }
+
+    let resolvedSub = null;
+    if (item.subcategoryId) {
+      if (!mongoose.Types.ObjectId.isValid(item.subcategoryId)) {
+        throw createHttpError(400, 'Invalid subcategory ID');
+      }
+      const subQ = Subcategory.findOne({ _id: item.subcategoryId, userId });
+      if (session) subQ.session(session);
+      const sub = await subQ;
+      if (!sub) {
+        throw createHttpError(404, 'Subcategory not found or does not belong to the user');
+      }
+      if (String(sub.categoryId) !== String(cat._id)) {
+        throw createHttpError(400, 'Selected subcategory does not belong to the chosen category');
+      }
+      const isSameExistingSub = existingExpense && String(existingExpense.subcategoryId) === String(sub._id);
+      if (sub.isArchived && !isSameExistingSub) {
+        throw createHttpError(400, `Archived subcategory "${sub.name}" cannot be used for new expenses`);
+      }
+      resolvedSub = sub;
+    }
+
+    return {
+      category: cat.name,
+      categoryId: cat._id,
+      subcategoryId: resolvedSub ? resolvedSub._id : null,
+      subcategory: resolvedSub ? resolvedSub.name : null
+    };
+  }
+
+  // Fallback by name (used by voice entry or legacy callers)
+  const rawCat = (item.category || '').trim().toLowerCase();
+  let matchedCat = null;
+  let matchedSub = null;
+
+  if (rawCat) {
+    const catQ = Category.findOne({ userId, normalizedName: rawCat, isArchived: false });
+    if (session) catQ.session(session);
+    matchedCat = await catQ;
+
+    if (!matchedCat) {
+      const subQ = Subcategory.findOne({ userId, normalizedName: rawCat, isArchived: false });
+      if (session) subQ.session(session);
+      const foundSub = await subQ;
+      if (foundSub) {
+        const parentQ = Category.findOne({ _id: foundSub.categoryId, userId, isArchived: false });
+        if (session) parentQ.session(session);
+        const parentCat = await parentQ;
+        if (parentCat) {
+          matchedCat = parentCat;
+          matchedSub = foundSub;
+        }
+      }
+    }
+  }
+
+  if (!matchedCat) {
+    matchedCat = await ensureUncategorizedCategory(userId, session);
+  }
+
+  if (!matchedSub && item.subcategory) {
+    const rawSub = item.subcategory.trim().toLowerCase();
+    const subQ = Subcategory.findOne({
+      userId,
+      categoryId: matchedCat._id,
+      normalizedName: rawSub,
+      isArchived: false
+    });
+    if (session) subQ.session(session);
+    matchedSub = await subQ;
+  }
+
+  return {
+    category: matchedCat.name,
+    categoryId: matchedCat._id,
+    subcategoryId: matchedSub ? matchedSub._id : null,
+    subcategory: matchedSub ? matchedSub.name : null
   };
 };
 
@@ -183,7 +298,9 @@ export const createExpenseFromVoice = async (userId, transcript, ipoAccountId = 
     throw createHttpError(404, 'User not found');
   }
 
-  const parsedExpenses = await parseExpenseFromText(transcript, user.defaultCurrency);
+  const userCats = await Category.find({ userId, isArchived: false }).select('name').lean();
+  const userSubs = await Subcategory.find({ userId, isArchived: false }).select('name categoryId').lean();
+  const parsedExpenses = await parseExpenseFromText(transcript, user.defaultCurrency, userCats, userSubs);
   const normalizedAccountId = normalizeOptionalAccountId(ipoAccountId);
 
   const { expenses } = await createExpenses(
@@ -200,7 +317,9 @@ export const createExpenseFromVoice = async (userId, transcript, ipoAccountId = 
 export const parseExpensesFromVoice = async (userId, transcript) => {
   const user = await User.findById(userId);
   if (!user) throw createHttpError(404, 'User not found');
-  return parseExpenseFromText(transcript, user.defaultCurrency);
+  const userCats = await Category.find({ userId, isArchived: false }).select('name _id').lean();
+  const userSubs = await Subcategory.find({ userId, isArchived: false }).select('name categoryId _id').lean();
+  return parseExpenseFromText(transcript, user.defaultCurrency, userCats, userSubs);
 };
 
 export const createExpenses = async (userId, expenses, source = 'voice', options = {}) => {
@@ -225,14 +344,19 @@ export const createExpenses = async (userId, expenses, source = 'voice', options
       }
     }
 
-    const docsToInsert = validatedItems.map((item) => {
+    const docsToInsert = [];
+    for (const item of validatedItems) {
       const { expenseDateTime: resolvedDt, transactionDate: resolvedTxDate } = resolveEntryDateTime(
         item.transactionDate
       );
-      return {
+      const catRefs = await resolveCategoryRefs(userId, item, session);
+      docsToInsert.push({
         userId,
         title: item.title,
-        category: item.category,
+        category: catRefs.category,
+        categoryId: catRefs.categoryId,
+        subcategoryId: catRefs.subcategoryId,
+        subcategory: catRefs.subcategory,
         amount: item.amount,
         currency: item.currency,
         type: item.type,
@@ -243,8 +367,8 @@ export const createExpenses = async (userId, expenses, source = 'voice', options
         paymentMethod: item.paymentMethod,
         expenseDateTime: resolvedDt,
         source
-      };
-    });
+      });
+    }
 
     const savedExpenses = await Expense.insertMany(
       docsToInsert,
@@ -378,7 +502,28 @@ export const updateExpenseById = async (userId, expenseId, updates = {}) => {
 
     // 4. Update expense fields
     if (updates.title !== undefined) existing.title = updates.title.trim();
-    if (updates.category !== undefined) existing.category = updates.category.trim();
+    if (
+      updates.categoryId !== undefined ||
+      updates.subcategoryId !== undefined ||
+      updates.category !== undefined
+    ) {
+      const catRefs = await resolveCategoryRefs(
+        userId,
+        {
+          type: newType,
+          isWithdrawal: existing.isWithdrawal,
+          categoryId: updates.categoryId,
+          subcategoryId: updates.subcategoryId,
+          category: updates.category ?? existing.category
+        },
+        session,
+        existing
+      );
+      existing.category = catRefs.category;
+      existing.categoryId = catRefs.categoryId;
+      existing.subcategoryId = catRefs.subcategoryId;
+      existing.subcategory = catRefs.subcategory;
+    }
     if (updates.amount !== undefined) existing.amount = newAmount;
     if (updates.currency !== undefined) existing.currency = updates.currency;
     if (updates.type !== undefined) existing.type = newType;
@@ -570,43 +715,61 @@ export const withdrawMoneyFromAccount = async (userId, payload = {}) => {
   });
 };
 
-export const getExpensesByDate = async (userId, dateString) => {
-  // ok so first it will fetch the family members mongoDB id from the database based on teh userid
-  const visibleUserIds = await familyService.getVisibleUserIds(userId);
+const formatExpenseRow = (exp) => {
+  const { userId: addedBy, categoryId: popCat, subcategoryId: popSub, ...rest } = exp;
+  const catObj = popCat && typeof popCat === 'object' && popCat._id ? popCat : null;
+  const subObj = popSub && typeof popSub === 'object' && popSub._id ? popSub : null;
 
-  // dateString is expected to be YYYY-MM-DD it takes the start time of today.
+  return {
+    ...rest,
+    categoryId: catObj ? String(catObj._id) : popCat ? String(popCat) : null,
+    category: catObj ? catObj.name : rest.category,
+    categoryIcon: catObj ? catObj.icon : null,
+    categoryColor: catObj ? catObj.color : null,
+    categoryArchived: catObj ? Boolean(catObj.isArchived) : false,
+    subcategoryId: subObj ? String(subObj._id) : popSub ? String(popSub) : null,
+    subcategory: subObj ? subObj.name : rest.subcategory || null,
+    subcategoryArchived: subObj ? Boolean(subObj.isArchived) : false,
+    addedBy: addedBy
+      ? { id: addedBy._id, name: addedBy.name, profilePictureUrl: addedBy.profilePictureUrl }
+      : null
+  };
+};
+
+const applyCategoryFilter = (queryObj, filters = {}) => {
+  if (filters.categoryId && mongoose.Types.ObjectId.isValid(filters.categoryId)) {
+    queryObj.categoryId = new mongoose.Types.ObjectId(filters.categoryId);
+  }
+  if (filters.subcategoryId && mongoose.Types.ObjectId.isValid(filters.subcategoryId)) {
+    queryObj.subcategoryId = new mongoose.Types.ObjectId(filters.subcategoryId);
+  }
+  return queryObj;
+};
+
+export const getExpensesByDate = async (userId, dateString, filters = {}) => {
+  const visibleUserIds = await familyService.getVisibleUserIds(userId);
   const startOfDay = new Date(dateString);
   startOfDay.setUTCHours(0, 0, 0, 0);
-
-  // it will take the end time of today
   const endOfDay = new Date(dateString);
   endOfDay.setUTCHours(23, 59, 59, 999);
 
-
-  // now it will fetch all the documents who's id is in the visibleUserIds. and expenseDateTime is greater then today's morning and less then today's night.
-  // and then it will attach the user's userId , name , profilePictureUrl then it will sort as expenseDateTime in decreasing order it means newest to oldest ..
-  // now lean method is new thing that it will not include all the methods which for mongoose Object so that it will fast and memory effcient and one more thing that by doing this we are just getting the javascript plain object ...
-  const expenses = await Expense.find({
-    userId: { $in: visibleUserIds },
-    expenseDateTime: {
-      $gte: startOfDay,
-      $lte: endOfDay
-    }
-  })
-  .populate('userId', 'name profilePictureUrl')
-  .sort({ expenseDateTime: -1 })
-  .lean();
-
-  
-  return await enrichWithdrawalsWithReturns(
-    expenses.map(exp => {
-      const { userId: addedBy, ...rest } = exp;
-      return {
-        ...rest,
-        addedBy: addedBy ? { id: addedBy._id, name: addedBy.name, profilePictureUrl: addedBy.profilePictureUrl } : null
-      };
-    })
+  const query = applyCategoryFilter(
+    {
+      userId: { $in: visibleUserIds },
+      isDeleted: { $ne: true },
+      expenseDateTime: { $gte: startOfDay, $lte: endOfDay }
+    },
+    filters
   );
+
+  const expenses = await Expense.find(query)
+    .populate('userId', 'name profilePictureUrl')
+    .populate('categoryId', 'name icon color isArchived')
+    .populate('subcategoryId', 'name icon color isArchived')
+    .sort({ expenseDateTime: -1 })
+    .lean();
+
+  return await enrichWithdrawalsWithReturns(expenses.map(formatExpenseRow));
 };
 
 export const getExpenseSummary = async (userId) => {
@@ -676,101 +839,107 @@ export const getExpenseSummary = async (userId) => {
 };
 
 export const getCategoryBreakdown = async (userId) => {
-
-  // first it will fetch all the user's id 
-  const visibleUserIds = await familyService.getVisibleUserIds(userId);
-  
-  // calculate the start and end of the month
-  const startOfMonth = dayjs().startOf('month').toDate();
-  const endOfMonth = dayjs().endOf('month').toDate();
-
-
-  // now aggregate function will run on the model
-  const breakdown = await Expense.aggregate([
-    {
-      // first filter the document where userid in the visibleUserIds and expense time greater then start month and lesser then end of month
-      $match: {
-        userId: { $in: visibleUserIds },
-        type: { $ne: 'Credit' },
-        isWithdrawal: { $ne: true },
-        expenseDateTime: { $gte: startOfMonth, $lte: endOfMonth }
-      }
-    },
-
-    // now it will group the document based on category and currency combination of both like ₹food and $food are calculating and it is totally different so that we can get the idea and side by side total and count is also increasing
-    {
-      $group: {
-        _id: { category: "$category", currency: "$currency" },
-        total: { $sum: "$amount" },
-        count: { $sum: 1 }
-      }
-    },
-
-    // it just reframe the document...
-    {
-      $project: {
-        _id: 0,
-        category: "$_id.category",
-        currency: "$_id.currency",
-        total: 1,
-        count: 1
-      }
-    }
-  ]);
-
-  return breakdown;
-};
-
-
-// this function is used to get the recent expenses from the database
-export const getRecentExpenses = async (userId, limit = 10) => {
-
-  // first it will get the family members Ids
-  const visibleUserIds = await familyService.getVisibleUserIds(userId);
-  
-
-  // then it will get the expenses from the Expense model and then it will sort in newest to oldest and then it applies the limit so only that document will fetched and then return by doing reframing..
-  const expenses = await Expense.find({ userId: { $in: visibleUserIds } })
-    .populate('userId', 'name profilePictureUrl')
-    .sort({ expenseDateTime: -1 })
-    .limit(limit)
-    .lean();
-    
-  return await enrichWithdrawalsWithReturns(
-    expenses.map(exp => {
-      const { userId: addedBy, ...rest } = exp;
-      return {
-        ...rest,
-        addedBy: addedBy ? { id: addedBy._id, name: addedBy.name, profilePictureUrl: addedBy.profilePictureUrl } : null
-      };
-    })
-  );
-};
-
-export const getCurrentMonthExpenses = async (userId) => {
   const visibleUserIds = await familyService.getVisibleUserIds(userId);
   const startOfMonth = dayjs().startOf('month').toDate();
   const endOfMonth = dayjs().endOf('month').toDate();
 
   const expenses = await Expense.find({
     userId: { $in: visibleUserIds },
+    type: { $ne: 'Credit' },
+    isWithdrawal: { $ne: true },
+    isDeleted: { $ne: true },
     expenseDateTime: { $gte: startOfMonth, $lte: endOfMonth }
   })
+    .populate('categoryId', 'name color icon')
+    .populate('subcategoryId', 'name')
+    .lean();
+
+  const byCategory = new Map();
+  for (const exp of expenses) {
+    const catName = exp.categoryId?.name || exp.category || 'Uncategorized';
+    const catId = exp.categoryId?._id ? String(exp.categoryId._id) : null;
+    const currency = exp.currency || 'INR';
+    const key = `${catId || catName}::${currency}`;
+
+    if (!byCategory.has(key)) {
+      byCategory.set(key, {
+        categoryId: catId,
+        category: catName,
+        color: exp.categoryId?.color || null,
+        icon: exp.categoryId?.icon || null,
+        currency,
+        total: 0,
+        count: 0,
+        subMap: new Map()
+      });
+    }
+    const bucket = byCategory.get(key);
+    bucket.total += Number(exp.amount) || 0;
+    bucket.count += 1;
+
+    if (exp.subcategoryId || exp.subcategory) {
+      const subId = exp.subcategoryId?._id ? String(exp.subcategoryId._id) : null;
+      const subName = exp.subcategoryId?.name || exp.subcategory;
+      const subKey = subId || subName;
+      if (!bucket.subMap.has(subKey)) {
+        bucket.subMap.set(subKey, {
+          subcategoryId: subId,
+          subcategory: subName,
+          total: 0,
+          count: 0
+        });
+      }
+      const subBucket = bucket.subMap.get(subKey);
+      subBucket.total += Number(exp.amount) || 0;
+      subBucket.count += 1;
+    }
+  }
+
+  return Array.from(byCategory.values()).map(({ subMap, ...rest }) => ({
+    ...rest,
+    subcategories: Array.from(subMap.values()).sort((a, b) => b.total - a.total)
+  }));
+};
+
+export const getRecentExpenses = async (userId, limit = 10, filters = {}) => {
+  const visibleUserIds = await familyService.getVisibleUserIds(userId);
+  const query = applyCategoryFilter(
+    { userId: { $in: visibleUserIds }, isDeleted: { $ne: true } },
+    filters
+  );
+
+  const expenses = await Expense.find(query)
     .populate('userId', 'name profilePictureUrl')
+    .populate('categoryId', 'name icon color isArchived')
+    .populate('subcategoryId', 'name icon color isArchived')
+    .sort({ expenseDateTime: -1 })
+    .limit(limit)
+    .lean();
+
+  return await enrichWithdrawalsWithReturns(expenses.map(formatExpenseRow));
+};
+
+export const getCurrentMonthExpenses = async (userId, filters = {}) => {
+  const visibleUserIds = await familyService.getVisibleUserIds(userId);
+  const startOfMonth = dayjs().startOf('month').toDate();
+  const endOfMonth = dayjs().endOf('month').toDate();
+  const query = applyCategoryFilter(
+    {
+      userId: { $in: visibleUserIds },
+      isDeleted: { $ne: true },
+      expenseDateTime: { $gte: startOfMonth, $lte: endOfMonth }
+    },
+    filters
+  );
+
+  const expenses = await Expense.find(query)
+    .populate('userId', 'name profilePictureUrl')
+    .populate('categoryId', 'name icon color isArchived')
+    .populate('subcategoryId', 'name icon color isArchived')
     .sort({ expenseDateTime: -1 })
     .lean();
 
-  return await enrichWithdrawalsWithReturns(
-    expenses.map(expense => {
-      const { userId: addedBy, ...rest } = expense;
-      return {
-        ...rest,
-        addedBy: addedBy
-          ? { id: addedBy._id, name: addedBy.name, profilePictureUrl: addedBy.profilePictureUrl }
-          : null
-      };
-    })
-  );
+  return await enrichWithdrawalsWithReturns(expenses.map(formatExpenseRow));
 };
 
 export const getCurrentWeekExpenses = async (userId) => {
@@ -780,21 +949,14 @@ export const getCurrentWeekExpenses = async (userId) => {
 
   const expenses = await Expense.find({
     userId: { $in: visibleUserIds },
+    isDeleted: { $ne: true },
     expenseDateTime: { $gte: startOfWeek, $lte: endOfWeek }
   })
     .populate('userId', 'name profilePictureUrl')
+    .populate('categoryId', 'name icon color isArchived')
+    .populate('subcategoryId', 'name icon color isArchived')
     .sort({ expenseDateTime: -1 })
     .lean();
 
-  return await enrichWithdrawalsWithReturns(
-    expenses.map(expense => {
-      const { userId: addedBy, ...rest } = expense;
-      return {
-        ...rest,
-        addedBy: addedBy
-          ? { id: addedBy._id, name: addedBy.name, profilePictureUrl: addedBy.profilePictureUrl }
-          : null
-      };
-    })
-  );
+  return await enrichWithdrawalsWithReturns(expenses.map(formatExpenseRow));
 };

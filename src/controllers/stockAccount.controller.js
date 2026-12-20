@@ -4,9 +4,12 @@ import {
   createStockHolding as createStockHoldingService,
   updateStockHolding as updateStockHoldingService,
   deleteStockHolding as deleteStockHoldingService,
-  recordStockTransaction as recordStockTransactionService
+  recordStockTransaction as recordStockTransactionService,
+  upsertStockPriceHistory
 } from '../services/stockAccount.service.js';
 import { generateAndEmailStockReport } from '../services/stockReport.service.js';
+import * as companyReportService from '../services/companyReport.service.js';
+import User from '../models/User.model.js';
 import { apiResponse } from '../utils/apiResponse.js';
 
 export const getStockAccounts = async (req, res, next) => {
@@ -75,6 +78,91 @@ export const emailStockReport = async (req, res, next) => {
       `Stock report (${result.periodLabel}) sent to ${result.email}`,
       result
     );
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const upsertCompanyPrice = async (req, res, next) => {
+  try {
+    const { company, date, price } = req.body || {};
+    const record = await upsertStockPriceHistory(req.user._id, company, date, price);
+    return apiResponse(res, 200, 'Company closing price saved', record);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getCompaniesSummaryReport = async (req, res, next) => {
+  try {
+    const companies = await companyReportService.getCompaniesReportSummary(req.user._id, {
+      accountId: req.query.accountId,
+      combine: req.query.combine
+    });
+    return apiResponse(res, 200, 'Companies summary retrieved', { companies });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getCompanyMonthWiseReport = async (req, res, next) => {
+  try {
+    const data = await companyReportService.getCompanyMonthReport(req.user._id, req.query);
+    return apiResponse(res, 200, 'Company month-wise report retrieved', data);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getCompanyDateWiseReport = async (req, res, next) => {
+  try {
+    const data = await companyReportService.getCompanyDateReport(req.user._id, req.query);
+    return apiResponse(res, 200, 'Company date-wise report retrieved', data);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const downloadCompanyReportPdf = async (req, res, next) => {
+  try {
+    const user = await User.findById(req.user._id).lean();
+    const [monthReport, dateReport] = await Promise.all([
+      companyReportService.getCompanyMonthReport(req.user._id, {
+        company: req.query.company,
+        accountId: req.query.accountId,
+        accountIds: req.query.accountIds,
+        from: req.query.monthFrom,
+        to: req.query.monthTo
+      }),
+      companyReportService.getCompanyDateReport(req.user._id, {
+        company: req.query.company,
+        accountId: req.query.accountId,
+        accountIds: req.query.accountIds,
+        from: req.query.dateFrom,
+        to: req.query.dateTo,
+        onlyWithPrice: req.query.onlyWithPrice,
+        includeAll: 'true'
+      })
+    ]);
+    const pdfBuffer = await companyReportService.generateCompanyReportPdfBuffer(user, monthReport, dateReport);
+    const safeName = monthReport.company.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const filename = `Company_Report_${safeName}_${monthReport.accountFilePart}_${dateReport.range.from}_to_${dateReport.range.to}.pdf`;
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(pdfBuffer);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const emailCompanyReportHandler = async (req, res, next) => {
+  try {
+    const { recipients, message, ...query } = req.body || {};
+    const result = await companyReportService.emailCompanyReport(req.user._id, query, {
+      recipients,
+      message
+    });
+    return apiResponse(res, 200, `Company report sent to ${result.recipients.join(', ')}`, result);
   } catch (error) {
     next(error);
   }

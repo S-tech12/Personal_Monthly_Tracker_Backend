@@ -58,7 +58,37 @@ const recoverMissingTransactions = (transcript, transactions, defaultCurrency, c
   }, [...transactions]);
 };
 
-export const parseExpenseFromText = async (transcript, defaultCurrency) => {
+const matchUserCategory = (rawName, userCategories = [], userSubcategories = []) => {
+  const needle = (rawName || '').trim().toLowerCase();
+  if (!needle) return { category: 'Uncategorized', categoryId: null, subcategory: null, subcategoryId: null };
+
+  const catMatch = userCategories.find((c) => c.name.trim().toLowerCase() === needle);
+  if (catMatch) {
+    return {
+      category: catMatch.name,
+      categoryId: catMatch._id ? String(catMatch._id) : null,
+      subcategory: null,
+      subcategoryId: null
+    };
+  }
+
+  const subMatch = userSubcategories.find((s) => s.name.trim().toLowerCase() === needle);
+  if (subMatch) {
+    const parent = userCategories.find((c) => String(c._id) === String(subMatch.categoryId));
+    if (parent) {
+      return {
+        category: parent.name,
+        categoryId: String(parent._id),
+        subcategory: subMatch.name,
+        subcategoryId: subMatch._id ? String(subMatch._id) : null
+      };
+    }
+  }
+
+  return { category: 'Uncategorized', categoryId: null, subcategory: null, subcategoryId: null };
+};
+
+export const parseExpenseFromText = async (transcript, defaultCurrency, userCategories = [], userSubcategories = []) => {
   try {
     // first it will check that gemini api key is there or not ?? if not then it will generate the error .
     if (!process.env.GEMINI_API_KEY) {
@@ -73,6 +103,9 @@ export const parseExpenseFromText = async (transcript, defaultCurrency) => {
       generationConfig: { responseMimeType: 'application/json', temperature: 0 }
     });
 
+    const userCategoryNames = userCategories.length > 0 ? userCategories.map((c) => c.name) : ALLOWED_CATEGORIES;
+    const userSubNames = userSubcategories.map((s) => s.name);
+
     // now this is the prompt in which  epass the transcript and says gemini to extract the meaning and then convert it into the json format
     const currentDate = new Date().toISOString().slice(0, 10);
     const prompt = `
@@ -86,12 +119,12 @@ INCOME means money coming in: earned, received, got, salary, sold, selling, refu
 Never skip an amount. Every amount must appear exactly once.
 
 For each item: amount must be a number without symbols or commas; title must be short; person is the named person or null; date is YYYY-MM-DD. Today is ${currentDate}; yesterday is the previous day; unspecified dates use ${currentDate}.
-Expense categories: Food, Rent, Bills, Transport, Shopping, Health, Entertainment, Other.
+Expense categories: ${userCategoryNames.join(', ')}${userSubNames.length ? ` (subcategories: ${userSubNames.join(', ')})` : ''}.
 Income categories: Salary, Freelancing, Sales, Gift, Refund, Other.
 
 Return ONLY valid JSON in exactly this shape, including both keys:
 {
-  "expenses": [{ "title": "", "amount": 0, "category": "", "person": null, "date": "" }],
+  "expenses": [{ "title": "", "amount": 0, "category": "", "subcategory": null, "person": null, "date": "" }],
   "incomes": [{ "title": "", "amount": 0, "category": "", "person": null, "date": "" }]
 }
     `.trim();
@@ -147,13 +180,31 @@ Return ONLY valid JSON in exactly this shape, including both keys:
       }
 
       const inferredType = type === 'Credit' || CREDIT_TERMS.test(title) ? 'Credit' : 'Debit';
-      const categoryList = inferredType === 'Credit' ? ALLOWED_INCOME_CATEGORIES : ALLOWED_CATEGORIES;
-      const finalCategory = categoryList.includes(category) ? category : 'Other';
       const finalCurrency = (currency && typeof currency === 'string') ? currency.toUpperCase() : defaultCurrency;
+
+      if (inferredType === 'Credit') {
+        const finalCategory = ALLOWED_INCOME_CATEGORIES.includes(category) ? category : 'Other';
+        return {
+          title: title.trim(),
+          category: finalCategory,
+          amount,
+          currency: finalCurrency,
+          type: inferredType,
+          person: person || null,
+          date: date || currentDate
+        };
+      }
+
+      const matched = userCategories.length > 0
+        ? matchUserCategory(item.subcategory || category, userCategories, userSubcategories)
+        : { category: ALLOWED_CATEGORIES.includes(category) ? category : 'Uncategorized', categoryId: null, subcategory: null, subcategoryId: null };
 
       return {
         title: title.trim(),
-        category: finalCategory,
+        category: matched.category,
+        categoryId: matched.categoryId,
+        subcategory: matched.subcategory,
+        subcategoryId: matched.subcategoryId,
         amount,
         currency: finalCurrency,
         type: inferredType,

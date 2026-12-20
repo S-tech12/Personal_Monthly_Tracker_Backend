@@ -1,5 +1,7 @@
 import * as reportService from '../services/report.service.js';
 import { generateAndSendCrDrReport } from '../services/crDrReport.service.js';
+import * as categorySpendingService from '../services/categorySpendingReport.service.js';
+import User from '../models/User.model.js';
 
 export const sendCurrentMonthReport = async (req, res, next) => {
   try {
@@ -58,6 +60,57 @@ export const sendCrDrReport = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       message: `Cr/Dr Report for ${result.accountNickname} sent to ${result.email}`,
+      data: result
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getCategorySpending = async (req, res, next) => {
+  try {
+    const report = await categorySpendingService.getCategorySpendingReport(req.user._id, req.query);
+    return res.status(200).json({ success: true, data: report });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getCategorySpendingDrilldown = async (req, res, next) => {
+  try {
+    const data = await categorySpendingService.getCategorySpendingExpenses(req.user._id, req.query);
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const downloadCategorySpendingPdf = async (req, res, next) => {
+  try {
+    const [user, report] = await Promise.all([
+      User.findById(req.user._id).lean(),
+      categorySpendingService.getCategorySpendingReport(req.user._id, req.query)
+    ]);
+    const pdfBuffer = await categorySpendingService.generateCategorySpendingPdfBuffer(user, report);
+    const filename = `Spending_Report_${report.range.from}_to_${report.range.to}.pdf`;
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(pdfBuffer);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const emailCategorySpending = async (req, res, next) => {
+  try {
+    const { recipients, message, ...filterQuery } = req.body || {};
+    const result = await categorySpendingService.emailCategorySpendingReport(req.user._id, filterQuery, {
+      recipients,
+      message
+    });
+    return res.status(200).json({
+      success: true,
+      message: `Spending report sent to ${result.recipients.join(', ')}`,
       data: result
     });
   } catch (error) {
