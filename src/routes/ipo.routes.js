@@ -11,6 +11,7 @@ import {
 import {
   createUpcomingIpo,
   getUpcomingIpos,
+  getMarketUpcomingIpos,
   getUpcomingIpo,
   updateUpcomingIpo,
   deleteUpcomingIpo
@@ -103,6 +104,7 @@ router.post('/accounts/:id/verify', protect, verifyAccount);
 // Upcoming IPOs CRUD
 router.post('/upcoming', protect, createUpcomingIpo);
 router.get('/upcoming', protect, getUpcomingIpos);
+router.get('/upcoming/market', protect, getMarketUpcomingIpos);
 router.get('/upcoming/:id', protect, getUpcomingIpo);
 router.put('/upcoming/:id', protect, updateUpcomingIpo);
 router.delete('/upcoming/:id', protect, deleteUpcomingIpo);
