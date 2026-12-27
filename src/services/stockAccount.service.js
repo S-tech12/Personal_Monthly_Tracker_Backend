@@ -4,6 +4,60 @@ import StockHolding from '../models/StockHolding.model.js';
 import StockPriceHistory from '../models/StockPriceHistory.model.js';
 import Expense from '../models/Expense.model.js';
 import { getEnrichedIpoAccounts } from '../utils/accountBalance.js';
+import {
+  getIstMarketWindowInfo,
+  fetchTejhqClosingPrice,
+  fetchTejhqLatestPreviousClosingPrice,
+  shiftIsoDateDays,
+  MARKET_HOURS_RESTRICTED_MESSAGE,
+  DATA_NOT_AVAILABLE_MESSAGE
+} from './tejhq.service.js';
+
+const normalizeSymbolAndExchange = (rawSymbol, rawExchange, { required = false } = {}) => {
+  const symbol = typeof rawSymbol === 'string' ? rawSymbol.trim().toUpperCase() : '';
+  const exchange = typeof rawExchange === 'string' ? rawExchange.trim().toUpperCase() : '';
+
+  if (required && !symbol) {
+    throw createHttpError(400, 'Stock Symbol is required (e.g. RELIANCE, TCS, AONESTEELS)');
+  }
+  if (symbol && !/^[A-Z0-9][A-Z0-9._&-]{0,24}$/.test(symbol)) {
+    throw createHttpError(400, 'Stock Symbol can only contain letters, numbers, ., _, &, or -');
+  }
+  if (required && !exchange) {
+    throw createHttpError(400, 'Stock Exchange is required (NSE or BSE)');
+  }
+  if (exchange && exchange !== 'NSE' && exchange !== 'BSE') {
+    throw createHttpError(400, 'Stock Exchange must be NSE or BSE');
+  }
+
+  return { symbol, exchange };
+};
+
+const serializeHolding = (h, latestPriceDateMap = null) => {
+  const norm = String(h.stockName || '').trim().toLowerCase();
+  return {
+    ...h,
+    id: String(h._id),
+    accountId: String(h.accountId),
+    symbol: String(h.symbol || h.tradingSymbol || '').trim().toUpperCase(),
+    exchange: h.exchange ? String(h.exchange).trim().toUpperCase() : '',
+    latestPriceDate: latestPriceDateMap ? latestPriceDateMap.get(norm) || null : null
+  };
+};
+
+const buildLatestPriceDateMap = async (userId) => {
+  const rows = await StockPriceHistory.find({ user: userId })
+    .select('normalizedCompany date')
+    .sort({ date: -1 })
+    .lean();
+  const map = new Map();
+  for (const r of rows) {
+    if (!map.has(r.normalizedCompany)) {
+      map.set(r.normalizedCompany, r.date);
+    }
+  }
+  return map;
+};
 
 export const toIstDateString = (dateInput = new Date()) => {
   if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
@@ -86,9 +140,10 @@ const computeTotals = (holdings) => {
 };
 
 export const getStockAccountsSummary = async (userId) => {
-  const [accounts, holdings] = await Promise.all([
+  const [accounts, holdings, latestPriceDateMap] = await Promise.all([
     getEnrichedIpoAccounts(userId),
-    StockHolding.find({ userId, status: 'holding', quantity: { $gt: 0 } }).sort({ purchaseDate: -1, createdAt: -1 }).lean()
+    StockHolding.find({ userId, status: 'holding', quantity: { $gt: 0 } }).sort({ purchaseDate: -1, createdAt: -1 }).lean(),
+    buildLatestPriceDateMap(userId)
   ]);
 
   return accounts.map((acc) => {
@@ -108,11 +163,7 @@ export const getStockAccountsSummary = async (userId) => {
       pendingProceeds: acc.pendingProceeds || 0,
       lastVerifiedAt: acc.lastVerifiedAt,
       ...metrics,
-      holdings: accHoldings.map((h) => ({
-        ...h,
-        id: String(h._id),
-        accountId: String(h.accountId)
-      }))
+      holdings: accHoldings.map((h) => serializeHolding(h, latestPriceDateMap))
     };
   });
 };
@@ -127,9 +178,12 @@ export const getStockAccountDetail = async (userId, accountId) => {
     throw createHttpError(404, 'Account not found');
   }
 
-  const holdings = await StockHolding.find({ userId, accountId, status: 'holding', quantity: { $gt: 0 } })
-    .sort({ purchaseDate: -1, createdAt: -1 })
-    .lean();
+  const [holdings, latestPriceDateMap] = await Promise.all([
+    StockHolding.find({ userId, accountId, status: 'holding', quantity: { $gt: 0 } })
+      .sort({ purchaseDate: -1, createdAt: -1 })
+      .lean(),
+    buildLatestPriceDateMap(userId)
+  ]);
 
   const metrics = computeTotals(holdings);
 
@@ -145,16 +199,12 @@ export const getStockAccountDetail = async (userId, accountId) => {
     pendingProceeds: account.pendingProceeds || 0,
     lastVerifiedAt: account.lastVerifiedAt,
     ...metrics,
-    holdings: holdings.map((h) => ({
-      ...h,
-      id: String(h._id),
-      accountId: String(h.accountId)
-    }))
+    holdings: holdings.map((h) => serializeHolding(h, latestPriceDateMap))
   };
 };
 
 export const createStockHolding = async (userId, data) => {
-  const { accountId, stockName, quantity, buyPrice, currentPrice, status, notes, date, purchaseDate } = data;
+  const { accountId, stockName, symbol: rawSymbol, tradingSymbol: legacySymbol, exchange: rawExchange, quantity, buyPrice, currentPrice, status, notes, date, purchaseDate } = data;
 
   if (!accountId || !mongoose.Types.ObjectId.isValid(accountId)) {
     throw createHttpError(400, 'Valid account ID is required');
@@ -191,10 +241,18 @@ export const createStockHolding = async (userId, data) => {
     }
   }
 
+  const { symbol, exchange } = normalizeSymbolAndExchange(
+    rawSymbol !== undefined ? rawSymbol : legacySymbol,
+    rawExchange,
+    { required: true }
+  );
+
   const holding = await StockHolding.create({
     userId,
     accountId,
     stockName: stockName.trim(),
+    symbol,
+    exchange,
     quantity: qty,
     buyPrice: buy,
     currentPrice: curr,
@@ -228,6 +286,19 @@ export const updateStockHolding = async (userId, holdingId, updates) => {
     }
     existing.stockName = updates.stockName.trim();
   }
+  const rawNextSymbol =
+    updates.symbol !== undefined
+      ? updates.symbol
+      : updates.tradingSymbol !== undefined
+        ? updates.tradingSymbol
+        : existing.symbol || existing.tradingSymbol;
+  const rawNextExchange =
+    updates.exchange !== undefined ? updates.exchange : existing.exchange;
+  const normalized = normalizeSymbolAndExchange(rawNextSymbol, rawNextExchange, {
+    required: true
+  });
+  existing.symbol = normalized.symbol;
+  existing.exchange = normalized.exchange;
   if (updates.quantity !== undefined) {
     const qty = Number(updates.quantity);
     if (!Number.isFinite(qty) || qty < 1) {
@@ -448,5 +519,200 @@ export const recordStockTransaction = async (userId, payload) => {
   await upsertStockPriceHistory(userId, trimmedCompany, txDate, unitPrice);
 
   return { account, holding, expense: creditExpense, totalAmount, action, warnings };
+};
+
+/**
+ * Fetches today's closing prices from TejHQ for every unique active stock in the
+ * selected account using its exact stored NSE/BSE tradingSymbol & exchange, then
+ * persists valid prices through the existing upsertStockPriceHistory service.
+ * Enforces the 10:00 AM – 3:30 PM IST restricted window.
+ */
+export const updateAccountTodayPrices = async (
+  userId,
+  accountId,
+  { now = new Date(), fetchImpl = globalThis.fetch, usePreviousDay = false } = {}
+) => {
+  const windowInfo = getIstMarketWindowInfo(now);
+  if (!usePreviousDay && windowInfo.isRestrictedWindow) {
+    const err = createHttpError(403, MARKET_HOURS_RESTRICTED_MESSAGE);
+    err.data = {
+      errorCode: 'MARKET_HOURS_RESTRICTED',
+      currentTimeIst: windowInfo.timeLabel,
+      date: windowInfo.dateStr
+    };
+    throw err;
+  }
+
+  if (!mongoose.Types.ObjectId.isValid(accountId)) {
+    throw createHttpError(400, 'Invalid account ID');
+  }
+
+  const account = await IpoAccount.findOne({ _id: accountId, userId }).lean();
+  if (!account) {
+    throw createHttpError(404, 'Account not found');
+  }
+
+  const holdings = await StockHolding.find({
+    userId,
+    accountId: account._id,
+    status: 'holding',
+    quantity: { $gt: 0 }
+  })
+    .sort({ updatedAt: -1, createdAt: -1 })
+    .lean();
+
+  if (holdings.length === 0) {
+    const accountDetail = await getStockAccountDetail(userId, String(account._id));
+    return {
+      date: windowInfo.dateStr,
+      isWeekend: windowInfo.isWeekend,
+      totalStocks: 0,
+      updated: [],
+      failed: [],
+      skipped: [],
+      message: 'No active stock holdings found in this account.',
+      accountDetail
+    };
+  }
+
+  // Group lots by normalized stockName so each company is fetched once.
+  const companyMap = new Map();
+  for (const h of holdings) {
+    const key = h.stockName.trim().toLowerCase();
+    const existing = companyMap.get(key);
+    const sym = String(h.symbol || h.tradingSymbol || '').trim().toUpperCase();
+    const ex = String(h.exchange || '').trim().toUpperCase();
+    if (!existing) {
+      companyMap.set(key, {
+        stockName: h.stockName.trim(),
+        symbol: sym,
+        exchange: ex
+      });
+    } else if ((!existing.symbol && sym) || (!existing.exchange && ex)) {
+      if (!existing.symbol && sym) existing.symbol = sym;
+      if (!existing.exchange && ex) existing.exchange = ex;
+    }
+  }
+
+  const companies = Array.from(companyMap.values());
+  const updated = [];
+  const failed = [];
+  const skipped = [];
+
+  for (const comp of companies) {
+    if (!comp.symbol) {
+      skipped.push({
+        stockName: comp.stockName,
+        symbol: '',
+        exchange: comp.exchange || '',
+        code: 'MISSING_SYMBOL',
+        reason: 'Stock Symbol is not set. Edit this stock to add its official NSE/BSE symbol.'
+      });
+      continue;
+    }
+    if (comp.exchange !== 'NSE' && comp.exchange !== 'BSE') {
+      skipped.push({
+        stockName: comp.stockName,
+        symbol: comp.symbol,
+        exchange: comp.exchange || '',
+        code: 'MISSING_EXCHANGE',
+        reason: 'Stock Exchange is not set. Edit this stock to select NSE or BSE.'
+      });
+      continue;
+    }
+
+    const result = usePreviousDay
+      ? await fetchTejhqLatestPreviousClosingPrice({
+          exchange: comp.exchange.toLowerCase(),
+          symbol: comp.symbol,
+          beforeDate: windowInfo.dateStr,
+          lookbackDays: 7,
+          fetchImpl
+        })
+      : await fetchTejhqClosingPrice({
+          exchange: comp.exchange.toLowerCase(),
+          symbol: comp.symbol,
+          date: windowInfo.dateStr,
+          fetchImpl
+        });
+
+    if (!result.ok) {
+      failed.push({
+        stockName: comp.stockName,
+        symbol: comp.symbol,
+        exchange: comp.exchange,
+        code: result.code,
+        reason: result.reason
+      });
+      continue;
+    }
+
+    const priceDateToSave = result.date || windowInfo.dateStr;
+    try {
+      await upsertStockPriceHistory(userId, comp.stockName, priceDateToSave, result.close);
+      updated.push({
+        stockName: comp.stockName,
+        symbol: result.symbol,
+        exchange: comp.exchange,
+        date: priceDateToSave,
+        close: result.close
+      });
+    } catch (dbErr) {
+      failed.push({
+        stockName: comp.stockName,
+        symbol: result.symbol,
+        exchange: comp.exchange,
+        code: 'DB_UPDATE_FAILED',
+        reason: dbErr?.message || 'Failed to save closing price in database.'
+      });
+    }
+  }
+
+  const accountDetail = await getStockAccountDetail(userId, String(account._id));
+
+  let message;
+  const allNoData =
+    updated.length === 0 &&
+    failed.length > 0 &&
+    failed.every((f) => f.code === 'NO_DATA_FOR_DATE');
+
+  const missingTodayData =
+    !usePreviousDay &&
+    updated.length === 0 &&
+    failed.some((f) => f.code === 'NO_DATA_FOR_DATE');
+
+  const previousDate = shiftIsoDateDays(windowInfo.dateStr, -1);
+
+  if (updated.length > 0 && failed.length === 0 && skipped.length === 0) {
+    message = usePreviousDay
+      ? `Previous trading day's stock data (${updated[0].date}) has been updated successfully.`
+      : "Today's stock data has been updated successfully.";
+  } else if (updated.length > 0) {
+    message = `Updated ${updated.length} stock(s); ${failed.length} failed; ${skipped.length} skipped.`;
+  } else if (allNoData) {
+    message = usePreviousDay
+      ? 'No recent previous closing price data was found.'
+      : windowInfo.isWeekend
+        ? `Market is closed today (${windowInfo.weekday}). ${DATA_NOT_AVAILABLE_MESSAGE}`
+        : DATA_NOT_AVAILABLE_MESSAGE;
+  } else if (skipped.length > 0 && failed.length === 0) {
+    message = `Skipped ${skipped.length} stock(s) missing an exact NSE/BSE trading symbol.`;
+  } else {
+    message = `Could not update ${usePreviousDay ? 'previous' : "today's"} stock data (${failed.length} failed, ${skipped.length} skipped).`;
+  }
+
+  return {
+    date: windowInfo.dateStr,
+    previousDate,
+    usedPreviousDay: Boolean(usePreviousDay),
+    missingTodayData,
+    isWeekend: windowInfo.isWeekend,
+    totalStocks: companies.length,
+    updated,
+    failed,
+    skipped,
+    message,
+    accountDetail
+  };
 };
 

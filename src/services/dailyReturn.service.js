@@ -2,6 +2,8 @@ import mongoose from 'mongoose';
 import DailyReturn from '../models/DailyReturn.model.js';
 import IpoAccount from '../models/IpoAccount.model.js';
 import StockHolding from '../models/StockHolding.model.js';
+import CompanyAlias from '../models/CompanyAlias.model.js';
+import { upsertStockPriceHistory } from './stockAccount.service.js';
 
 const createHttpError = (statusCode, message) => {
   const err = new Error(message);
@@ -226,5 +228,124 @@ export const getDailyReturnsHistory = async (userId, accountId = null) => {
         : null
     }
   };
+};
+
+export const saveBulkImportedDailyReturns = async (
+  userId,
+  { entries = [], companyPrices = [], savePrices = true, learnedAliases = [] } = {}
+) => {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw createHttpError(400, 'At least one account summary row is required');
+  }
+
+  const validatedEntries = [];
+  const seenAccDate = new Set();
+
+  for (const item of entries) {
+    const accountId = item?.accountId;
+    if (!accountId || !mongoose.Types.ObjectId.isValid(accountId)) {
+      throw createHttpError(400, 'Valid accountId is required for every row');
+    }
+    const dateStr = item?.date && /^\d{4}-\d{2}-\d{2}$/.test(item.date) ? item.date : getTodayIstDateString();
+    const key = `${accountId}::${dateStr}`;
+    if (seenAccDate.has(key)) {
+      throw createHttpError(400, 'Duplicate account and date row in import');
+    }
+    seenAccDate.add(key);
+
+    const account = await IpoAccount.findOne({ _id: accountId, userId }).lean();
+    if (!account) {
+      throw createHttpError(404, 'Account not found or does not belong to the user');
+    }
+
+    const totalInvested = parseStrictNumber(item.totalInvested, `Total Invested (${account.nickname})`);
+    if (totalInvested < 0) {
+      throw createHttpError(400, `Total Invested cannot be negative (${account.nickname})`);
+    }
+    const totalReturns = parseStrictNumber(item.totalReturns, `Total Returns (${account.nickname})`);
+    const oneDayReturns = parseStrictNumber(item.oneDayReturns, `1D Returns (${account.nickname})`);
+
+    validatedEntries.push({ accountId: account._id, date: dateStr, totalInvested, totalReturns, oneDayReturns });
+  }
+
+  const validatedPrices = [];
+  if (savePrices && Array.isArray(companyPrices)) {
+    for (const cp of companyPrices) {
+      if (!cp?.company || !cp?.accountId || !mongoose.Types.ObjectId.isValid(cp.accountId)) continue;
+      const holding = await StockHolding.findOne({
+        userId,
+        accountId: cp.accountId,
+        status: 'holding',
+        quantity: { $gt: 0 },
+        stockName: { $regex: new RegExp(`^${String(cp.company).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+      }).lean();
+      if (!holding) {
+        throw createHttpError(400, `Company "${cp.company}" is not held in the selected account`);
+      }
+      const price = parseStrictNumber(cp.price, `Price (${cp.company})`);
+      if (price < 0) throw createHttpError(400, `Price cannot be negative (${cp.company})`);
+      const dateStr = cp.date && /^\d{4}-\d{2}-\d{2}$/.test(cp.date) ? cp.date : getTodayIstDateString();
+      validatedPrices.push({ company: holding.stockName, date: dateStr, price });
+    }
+  }
+
+  const runWork = async (session) => {
+    const savedEntries = [];
+    for (const row of validatedEntries) {
+      const doc = await DailyReturn.findOneAndUpdate(
+        { user: userId, account: row.accountId, date: row.date },
+        {
+          $set: {
+            totalInvested: row.totalInvested,
+            totalReturns: row.totalReturns,
+            oneDayReturns: row.oneDayReturns
+          }
+        },
+        { upsert: true, new: true, runValidators: true, ...(session ? { session } : {}) }
+      );
+      savedEntries.push(doc);
+    }
+
+    if (savePrices) {
+      for (const cp of validatedPrices) {
+        await upsertStockPriceHistory(userId, cp.company, cp.date, cp.price);
+      }
+    }
+
+    if (Array.isArray(learnedAliases)) {
+      for (const al of learnedAliases) {
+        if (!al?.readName || !al?.targetCompany) continue;
+        const norm = String(al.readName).trim().toLowerCase();
+        if (!norm || norm === String(al.targetCompany).trim().toLowerCase()) continue;
+        await CompanyAlias.findOneAndUpdate(
+          { userId, aliasNormalized: norm },
+          { $set: { targetCompany: String(al.targetCompany).trim() } },
+          { upsert: true, ...(session ? { session } : {}) }
+        );
+      }
+    }
+
+    return { savedEntriesCount: savedEntries.length, savedPricesCount: validatedPrices.length };
+  };
+
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      result = await runWork(session);
+    });
+    const weekData = await getCurrentWeekDailyReturns(userId);
+    return { ...result, weekData };
+  } catch (err) {
+    const msg = String(err?.message || '');
+    if (err?.code === 20 || /replica set|retryable writes/i.test(msg)) {
+      const result = await runWork(null);
+      const weekData = await getCurrentWeekDailyReturns(userId);
+      return { ...result, weekData };
+    }
+    throw err;
+  } finally {
+    await session.endSession();
+  }
 };
 

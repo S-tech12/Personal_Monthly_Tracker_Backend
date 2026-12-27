@@ -19,6 +19,19 @@ const stockHoldingSchema = new mongoose.Schema(
       required: [true, 'Stock name is required'],
       trim: true
     },
+    symbol: {
+      type: String,
+      default: '',
+      uppercase: true,
+      trim: true
+    },
+    exchange: {
+      type: String,
+      enum: ['NSE', 'BSE', ''],
+      default: '',
+      uppercase: true,
+      trim: true
+    },
     quantity: {
       type: Number,
       required: [true, 'Quantity is required'],

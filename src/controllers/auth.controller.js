@@ -111,24 +111,9 @@ export const login = async (req, res, next) => {
       return apiResponse(res, 400, 'Validation failed', errors);
     }
 
-    // Issue short-lived access token + 10-day httpOnly refresh token cookie
+    // Issue persistent 10-day access token + 10-day httpOnly refresh token cookies
     const { token, refreshToken, user } = await authService.loginUser(req.body);
-    const isProd = process.env.NODE_ENV === 'production';
-
-    res.cookie('token', token, {
-      httpOnly: true,
-      secure: isProd,
-      sameSite: isProd ? 'none' : 'lax',
-      maxAge: authService.ACCESS_TOKEN_MAX_AGE_MS
-    });
-
-    res.cookie('refreshToken', refreshToken, {
-      httpOnly: true,
-      secure: isProd,
-      sameSite: isProd ? 'none' : 'lax',
-      maxAge: authService.REFRESH_TOKEN_MAX_AGE_MS,
-      path: '/api/auth'
-    });
+    authService.setSessionCookies(res, token, refreshToken);
 
     return apiResponse(res, 200, 'Login successful', { user });
   } catch (error) {
@@ -140,47 +125,21 @@ export const refresh = async (req, res, next) => {
   try {
     const rawRefreshToken = req.cookies?.refreshToken;
     const { token, user } = await authService.refreshAccessToken(rawRefreshToken);
-    const isProd = process.env.NODE_ENV === 'production';
-
-    res.cookie('token', token, {
-      httpOnly: true,
-      secure: isProd,
-      sameSite: isProd ? 'none' : 'lax',
-      maxAge: authService.ACCESS_TOKEN_MAX_AGE_MS
-    });
+    authService.setAccessTokenCookie(res, token);
 
     return apiResponse(res, 200, 'Session refreshed', { user });
   } catch (error) {
-    const isProd = process.env.NODE_ENV === 'production';
-    res.clearCookie('token', {
-      httpOnly: true,
-      secure: isProd,
-      sameSite: isProd ? 'none' : 'lax'
-    });
-    res.clearCookie('refreshToken', {
-      httpOnly: true,
-      secure: isProd,
-      sameSite: isProd ? 'none' : 'lax',
-      path: '/api/auth'
-    });
+    // Only clear cookies when the refresh token is actually invalid/expired/revoked
+    if (error?.statusCode === 401) {
+      authService.clearSessionCookies(res);
+    }
     next(error);
   }
 };
 
 export const logout = async (req, res) => {
-  const isProd = process.env.NODE_ENV === 'production';
   await authService.revokeRefreshToken(req.cookies?.refreshToken).catch(() => {});
-  res.clearCookie('token', {
-    httpOnly: true,
-    secure: isProd,
-    sameSite: isProd ? 'none' : 'lax'
-  });
-  res.clearCookie('refreshToken', {
-    httpOnly: true,
-    secure: isProd,
-    sameSite: isProd ? 'none' : 'lax',
-    path: '/api/auth'
-  });
+  authService.clearSessionCookies(res);
   return apiResponse(res, 200, 'Logged out successfully');
 };
 
@@ -314,14 +273,7 @@ export const updatePassword = async (req, res, next) => {
 export const deleteAccount = async (req, res, next) => {
   try {
     await authService.deleteAccount(req.user._id);
-    
-    // Clear cookie similar to logout
-    res.clearCookie('token', {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax'
-    });
-    
+    authService.clearSessionCookies(res);
     return apiResponse(res, 200, 'Account deleted successfully');
   } catch (error) {
     next(error);

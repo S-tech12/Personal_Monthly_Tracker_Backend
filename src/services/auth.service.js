@@ -6,15 +6,53 @@ import { sendOtpEmail, sendNewPasswordEmail } from './email.service.js';
 import { ensureDefaultCategoriesForUser } from './category.service.js';
 import jwt from 'jsonwebtoken';
 
-export const ACCESS_TOKEN_MAX_AGE_MS = 15 * 60 * 1000; // 15 minutes
-export const REFRESH_TOKEN_MAX_AGE_MS = 10 * 24 * 60 * 60 * 1000; // 10 days
+export const SESSION_DURATION_MS = 10 * 24 * 60 * 60 * 1000; // 10 days
+export const ACCESS_TOKEN_MAX_AGE_MS = SESSION_DURATION_MS; // 10 days persistent cookie
+export const REFRESH_TOKEN_MAX_AGE_MS = SESSION_DURATION_MS; // 10 days persistent cookie
+
+export const getCookieBaseOptions = () => {
+  const isProd = process.env.NODE_ENV === 'production';
+  return {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: isProd ? 'none' : 'lax',
+    path: '/'
+  };
+};
+
+export const setAccessTokenCookie = (res, token) => {
+  const expires = new Date(Date.now() + ACCESS_TOKEN_MAX_AGE_MS);
+  res.cookie('token', token, {
+    ...getCookieBaseOptions(),
+    maxAge: ACCESS_TOKEN_MAX_AGE_MS,
+    expires
+  });
+};
+
+export const setSessionCookies = (res, token, refreshToken) => {
+  setAccessTokenCookie(res, token);
+  const expires = new Date(Date.now() + REFRESH_TOKEN_MAX_AGE_MS);
+  res.cookie('refreshToken', refreshToken, {
+    ...getCookieBaseOptions(),
+    maxAge: REFRESH_TOKEN_MAX_AGE_MS,
+    expires
+  });
+};
+
+export const clearSessionCookies = (res) => {
+  const base = getCookieBaseOptions();
+  res.clearCookie('token', base);
+  res.clearCookie('refreshToken', base);
+  // Also clear legacy path-scoped refreshToken cookie issued before path was unified to '/'
+  res.clearCookie('refreshToken', { ...base, path: '/api/auth' });
+};
 
 const hashRefreshToken = (rawToken) =>
   crypto.createHash('sha256').update(String(rawToken)).digest('hex');
 
 const signAccessToken = (userId) =>
   jwt.sign({ userId }, process.env.JWT_SECRET, {
-    expiresIn: process.env.JWT_ACCESS_EXPIRES_IN || '15m'
+    expiresIn: process.env.JWT_ACCESS_EXPIRES_IN || '10d'
   });
 
 export const registerUser = async ({ name, email, password }) => {

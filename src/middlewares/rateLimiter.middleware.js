@@ -43,3 +43,10 @@ export const emailReportRateLimiter = createRateLimiter({
   keyGenerator: (req) => `email:${req.user?._id ? String(req.user._id) : req.ip || 'unknown'}`,
   message: 'Email limit reached (max 5 report emails per hour). Please try again later.'
 });
+
+export const aiPerMinuteRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 8,
+  keyGenerator: (req) => `ai:${req.user?._id ? String(req.user._id) : req.ip || 'unknown'}`,
+  message: 'Too many AI screenshot reads per minute. Please wait a few seconds.'
+});

@@ -34,6 +34,7 @@ import {
   recordStockTransaction,
   emailStockReport,
   upsertCompanyPrice,
+  updateTodayStockPrices,
   getCompaniesSummaryReport,
   getCompanyMonthWiseReport,
   getCompanyDateWiseReport,
@@ -73,6 +74,19 @@ import {
   downloadProfitLossPdf,
   emailProfitLossReport
 } from '../controllers/profitLossSummary.controller.js';
+import {
+  aiUpload,
+  extractUpcomingIpo,
+  extractDailyReturns,
+  extractStockPrices,
+  getAiUsageHandler,
+  getAiStatusHandler,
+  testAiConnectionHandler,
+  saveUpcomingIposBulkHandler,
+  saveDailyReturnsImportHandler,
+  saveStockPricesBulkHandler
+} from '../controllers/ai.controller.js';
+import { aiPerMinuteRateLimiter } from '../middlewares/rateLimiter.middleware.js';
 import { protect } from '../middlewares/auth.middleware.js';
 
 const router = Router();
@@ -116,6 +130,7 @@ router.post('/stock-accounts/sales/:id/reverse-withdrawal', protect, reverseSale
 router.get('/stock-accounts/sales/pdf', protect, downloadSoldSharesPdf);
 router.post('/stock-accounts/sales/email', protect, emailReportRateLimiter, emailSoldSharesReport);
 router.post('/stock-accounts/prices', protect, upsertCompanyPrice);
+router.post('/stock-accounts/:accountId/update-today-prices', protect, updateTodayStockPrices);
 router.get('/stock-accounts/company-report/summary', protect, getCompaniesSummaryReport);
 router.get('/stock-accounts/company-report/monthly', protect, getCompanyMonthWiseReport);
 router.get('/stock-accounts/company-report/daily', protect, getCompanyDateWiseReport);
@@ -147,6 +162,17 @@ router.get('/final-statement/pdf', protect, downloadFinalStatementPdf);
 router.get('/profit-loss-summary', protect, getProfitLossSummary);
 router.get('/profit-loss-summary/pdf', protect, downloadProfitLossPdf);
 router.post('/profit-loss-summary/email', protect, emailReportRateLimiter, emailProfitLossReport);
+
+// AI Screenshot Import & Usage Diagnostics
+router.post('/extract/upcoming-ipo', protect, aiPerMinuteRateLimiter, aiUpload.array('images', 4), extractUpcomingIpo);
+router.post('/extract/daily-returns', protect, aiPerMinuteRateLimiter, aiUpload.array('images', 4), extractDailyReturns);
+router.post('/extract/stock-prices', protect, aiPerMinuteRateLimiter, aiUpload.array('images', 4), extractStockPrices);
+router.get('/ai/usage', protect, getAiUsageHandler);
+router.get('/ai/status/:requestId', protect, getAiStatusHandler);
+router.post('/ai/test-connection', protect, aiPerMinuteRateLimiter, testAiConnectionHandler);
+router.post('/upcoming/bulk', protect, saveUpcomingIposBulkHandler);
+router.post('/daily-returns/import-save', protect, saveDailyReturnsImportHandler);
+router.post('/stock-accounts/prices/bulk', protect, saveStockPricesBulkHandler);
 
 export default router;
 
