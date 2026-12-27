@@ -11,6 +11,10 @@ import categoryRoutes from './category.routes.js';
 
 const router = express.Router();
 
+router.get('/health', (req, res) => {
+  res.json({ ok: true, ts: Date.now() });
+});
+
 router.use('/auth', authRoutes);
 router.use('/expenses', expenseRoutes);
 router.use('/settings', settingsRoutes);

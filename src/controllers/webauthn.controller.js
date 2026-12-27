@@ -43,22 +43,7 @@ export const verifyAuthenticate = async (req, res, next) => {
     const { token, refreshToken, user } =
       await webauthnService.verifyAuthenticationAndIssueSession(response);
 
-    const isProd = process.env.NODE_ENV === 'production';
-
-    res.cookie('token', token, {
-      httpOnly: true,
-      secure: isProd,
-      sameSite: isProd ? 'none' : 'lax',
-      maxAge: authService.ACCESS_TOKEN_MAX_AGE_MS
-    });
-
-    res.cookie('refreshToken', refreshToken, {
-      httpOnly: true,
-      secure: isProd,
-      sameSite: isProd ? 'none' : 'lax',
-      maxAge: authService.REFRESH_TOKEN_MAX_AGE_MS,
-      path: '/api/auth'
-    });
+    authService.setSessionCookies(res, token, refreshToken);
 
     return apiResponse(res, 200, 'Fingerprint login successful', { user });
   } catch (error) {

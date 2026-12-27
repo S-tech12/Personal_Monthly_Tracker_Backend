@@ -5,7 +5,8 @@ import {
   updateStockHolding as updateStockHoldingService,
   deleteStockHolding as deleteStockHoldingService,
   recordStockTransaction as recordStockTransactionService,
-  upsertStockPriceHistory
+  upsertStockPriceHistory,
+  updateAccountTodayPrices as updateAccountTodayPricesService
 } from '../services/stockAccount.service.js';
 import { generateAndEmailStockReport } from '../services/stockReport.service.js';
 import * as companyReportService from '../services/companyReport.service.js';
@@ -88,6 +89,18 @@ export const upsertCompanyPrice = async (req, res, next) => {
     const { company, date, price } = req.body || {};
     const record = await upsertStockPriceHistory(req.user._id, company, date, price);
     return apiResponse(res, 200, 'Company closing price saved', record);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const updateTodayStockPrices = async (req, res, next) => {
+  try {
+    const usePreviousDay = Boolean(req.body?.usePreviousDay);
+    const result = await updateAccountTodayPricesService(req.user._id, req.params.accountId, {
+      usePreviousDay
+    });
+    return apiResponse(res, 200, result.message, result);
   } catch (error) {
     next(error);
   }

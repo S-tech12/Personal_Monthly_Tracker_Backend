@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import UpcomingIpo from '../models/UpcomingIpo.model.js';
 
 const createHttpError = (statusCode, message) => {
@@ -138,5 +139,57 @@ export const updateUpcomingIpo = async (userId, id, updates) => {
 
 export const deleteUpcomingIpo = async (userId, id) => {
   return await UpcomingIpo.findOneAndDelete({ _id: id, userId });
+};
+
+export const createUpcomingIposBulk = async (userId, items = []) => {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw createHttpError(400, 'At least one IPO item is required');
+  }
+
+  const docs = items.map((ipoData, idx) => {
+    const companyName = (ipoData.companyName || '').trim();
+    if (!companyName) throw createHttpError(400, `Row ${idx + 1}: Company name is required`);
+    validatePriceBandHasPositivePrices(ipoData.priceBand);
+    const openingDate = (ipoData.openingDate || '').trim();
+    const closingDate = (ipoData.closingDate || '').trim();
+    if (!openingDate || !closingDate) {
+      throw createHttpError(400, `${companyName}: Opening and closing dates are required`);
+    }
+    if (closingDate < openingDate) {
+      throw createHttpError(400, `${companyName}: Closing date cannot be before opening date`);
+    }
+    const shares = Number(ipoData.shares);
+    if (!Number.isFinite(shares) || shares < 1) {
+      throw createHttpError(400, `${companyName}: Lot size must be at least 1`);
+    }
+    return {
+      userId,
+      companyName,
+      priceBand: ipoData.priceBand.trim(),
+      shares,
+      openingDate,
+      closingDate,
+      resultDate: (ipoData.resultDate || closingDate).trim(),
+      listingDate: (ipoData.listingDate || ipoData.resultDate || closingDate).trim(),
+      status: ipoData.status || 'upcoming'
+    };
+  });
+
+  const session = await mongoose.startSession();
+  try {
+    let created = [];
+    await session.withTransaction(async () => {
+      created = await UpcomingIpo.insertMany(docs, { session });
+    });
+    return created;
+  } catch (err) {
+    const msg = String(err?.message || '');
+    if (err?.code === 20 || /replica set|retryable writes/i.test(msg)) {
+      return await UpcomingIpo.insertMany(docs);
+    }
+    throw err;
+  } finally {
+    await session.endSession();
+  }
 };
 
