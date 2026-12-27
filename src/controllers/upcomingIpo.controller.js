@@ -5,6 +5,7 @@ import {
   updateUpcomingIpo as updateUpcomingIpoService,
   deleteUpcomingIpo as deleteUpcomingIpoService
 } from '../services/upcomingIpo.service.js';
+import { getMarketUpcomingIpos as getMarketUpcomingIposService } from '../services/ipoAlerts.service.js';
 import { apiResponse } from '../utils/apiResponse.js';
 
 export const createUpcomingIpo = async (req, res, next) => {
@@ -78,6 +79,16 @@ export const getUpcomingIpos = async (req, res, next) => {
   try {
     const ipos = await getUpcomingIposService(req.user._id);
     return apiResponse(res, 200, 'Upcoming IPOs retrieved successfully', ipos);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getMarketUpcomingIpos = async (req, res, next) => {
+  try {
+    const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
+    const data = await getMarketUpcomingIposService({ forceRefresh });
+    return apiResponse(res, 200, 'Market upcoming IPOs retrieved successfully', data);
   } catch (error) {
     next(error);
   }
