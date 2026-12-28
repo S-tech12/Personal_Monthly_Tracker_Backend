@@ -68,7 +68,10 @@ import {
 } from '../controllers/monthlyReport.controller.js';
 import {
   getFinalStatement,
-  downloadFinalStatementPdf
+  downloadFinalStatementPdf,
+  saveFinalStatementSnapshotHandler,
+  listFinalStatementSnapshotsHandler,
+  downloadFinalStatementHistoryPdf
 } from '../controllers/finalStatement.controller.js';
 import {
   getProfitLossSummary,
@@ -159,6 +162,9 @@ router.post('/monthly-report/email', protect, emailMonthlyReport);
 // Final Statement of Account
 router.get('/final-statement', protect, getFinalStatement);
 router.get('/final-statement/pdf', protect, downloadFinalStatementPdf);
+router.post('/final-statement/snapshot', protect, saveFinalStatementSnapshotHandler);
+router.get('/final-statement/snapshots', protect, listFinalStatementSnapshotsHandler);
+router.get('/final-statement/history-pdf', protect, downloadFinalStatementHistoryPdf);
 
 // Profit & Loss Summary
 router.get('/profit-loss-summary', protect, getProfitLossSummary);
