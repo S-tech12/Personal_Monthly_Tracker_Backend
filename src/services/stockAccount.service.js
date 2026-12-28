@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import IpoAccount from '../models/IpoAccount.model.js';
 import StockHolding from '../models/StockHolding.model.js';
 import StockPriceHistory from '../models/StockPriceHistory.model.js';
+import DailyReturn from '../models/DailyReturn.model.js';
 import Expense from '../models/Expense.model.js';
 import { getEnrichedIpoAccounts } from '../utils/accountBalance.js';
 import {
@@ -670,6 +671,68 @@ export const updateAccountTodayPrices = async (
 
   const accountDetail = await getStockAccountDetail(userId, String(account._id));
 
+  // Automatically upsert DailyReturn for this account & date whenever at least 1 stock updated
+  let dailyReturnSaved = null;
+  if (updated.length > 0) {
+    const targetDate = updated.reduce(
+      (max, u) => (u.date > max ? u.date : max),
+      updated[0].date
+    );
+    const totalInvested = Math.round((Number(accountDetail.totalInvested) || 0) * 100) / 100;
+    const totalReturns = Math.round((Number(accountDetail.netProfit) || 0) * 100) / 100;
+
+    let oneDayReturns = 0;
+    const prevDaily = await DailyReturn.findOne({
+      user: userId,
+      account: account._id,
+      date: { $lt: targetDate }
+    })
+      .sort({ date: -1 })
+      .lean();
+
+    if (prevDaily) {
+      oneDayReturns =
+        Math.round((totalReturns - (Number(prevDaily.totalReturns) || 0)) * 100) / 100;
+    } else {
+      // Fallback: compute 1D change from previous StockPriceHistory records if available
+      let deltaSum = 0;
+      for (const h of accountDetail.holdings || []) {
+        const norm = String(h.stockName || '').trim().toLowerCase();
+        const prevPriceRec = await StockPriceHistory.findOne({
+          user: userId,
+          normalizedCompany: norm,
+          date: { $lt: targetDate }
+        })
+          .sort({ date: -1 })
+          .lean();
+        if (prevPriceRec && Number.isFinite(Number(prevPriceRec.price))) {
+          deltaSum += ((Number(h.currentPrice) || 0) - Number(prevPriceRec.price)) * (Number(h.quantity) || 0);
+        }
+      }
+      oneDayReturns = Math.round(deltaSum * 100) / 100;
+    }
+
+    const doc = await DailyReturn.findOneAndUpdate(
+      { user: userId, account: account._id, date: targetDate },
+      {
+        $set: {
+          totalInvested,
+          totalReturns,
+          oneDayReturns
+        }
+      },
+      { upsert: true, returnDocument: 'after', runValidators: true }
+    ).lean();
+
+    dailyReturnSaved = {
+      id: String(doc._id),
+      date: doc.date,
+      totalInvested: doc.totalInvested,
+      totalReturns: doc.totalReturns,
+      oneDayReturns: doc.oneDayReturns
+    };
+  }
+
   let message;
   const allNoData =
     updated.length === 0 &&
@@ -685,10 +748,10 @@ export const updateAccountTodayPrices = async (
 
   if (updated.length > 0 && failed.length === 0 && skipped.length === 0) {
     message = usePreviousDay
-      ? `Previous trading day's stock data (${updated[0].date}) has been updated successfully.`
-      : "Today's stock data has been updated successfully.";
+      ? `Previous trading day's stock data (${updated[0].date}) & Daily Returns updated successfully.`
+      : "Today's stock data & Daily Returns have been updated successfully.";
   } else if (updated.length > 0) {
-    message = `Updated ${updated.length} stock(s); ${failed.length} failed; ${skipped.length} skipped.`;
+    message = `Updated ${updated.length} stock(s) & Daily Returns; ${failed.length} failed; ${skipped.length} skipped.`;
   } else if (allNoData) {
     message = usePreviousDay
       ? 'No recent previous closing price data was found.'
@@ -711,6 +774,7 @@ export const updateAccountTodayPrices = async (
     updated,
     failed,
     skipped,
+    dailyReturn: dailyReturnSaved,
     message,
     accountDetail
   };
