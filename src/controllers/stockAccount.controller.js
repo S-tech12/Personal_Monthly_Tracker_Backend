@@ -6,7 +6,8 @@ import {
   deleteStockHolding as deleteStockHoldingService,
   recordStockTransaction as recordStockTransactionService,
   upsertStockPriceHistory,
-  updateAccountTodayPrices as updateAccountTodayPricesService
+  updateAccountTodayPrices as updateAccountTodayPricesService,
+  addPreviousTradingData as addPreviousTradingDataService
 } from '../services/stockAccount.service.js';
 import { generateAndEmailStockReport } from '../services/stockReport.service.js';
 import * as companyReportService from '../services/companyReport.service.js';
@@ -101,6 +102,28 @@ export const updateTodayStockPrices = async (req, res, next) => {
       usePreviousDay
     });
     return apiResponse(res, 200, result.message, result);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const addPreviousTradingDataHandler = async (req, res, next) => {
+  try {
+    const result = await addPreviousTradingDataService(req.user._id, {
+      ...(req.body || {}),
+      accountId: req.params.accountId || req.body?.accountId
+    });
+    const priceMsg = result.priceSync.savedCount > 0
+      ? ` & ${result.priceSync.savedCount} historical price(s) synced`
+      : result.priceSync.error
+        ? ` (price sync skipped: ${result.priceSync.error})`
+        : '';
+    return apiResponse(
+      res,
+      201,
+      `Previous trading data saved for ${result.stockName}${priceMsg}`,
+      result
+    );
   } catch (error) {
     next(error);
   }

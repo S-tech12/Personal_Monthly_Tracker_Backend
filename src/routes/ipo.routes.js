@@ -36,6 +36,7 @@ import {
   emailStockReport,
   upsertCompanyPrice,
   updateTodayStockPrices,
+  addPreviousTradingDataHandler,
   getCompaniesSummaryReport,
   getCompanyMonthWiseReport,
   getCompanyDateWiseReport,
@@ -136,6 +137,7 @@ router.get('/stock-accounts/sales/pdf', protect, downloadSoldSharesPdf);
 router.post('/stock-accounts/sales/email', protect, emailReportRateLimiter, emailSoldSharesReport);
 router.post('/stock-accounts/prices', protect, upsertCompanyPrice);
 router.post('/stock-accounts/:accountId/update-today-prices', protect, updateTodayStockPrices);
+router.post('/stock-accounts/:accountId/previous-trading-data', protect, addPreviousTradingDataHandler);
 router.get('/stock-accounts/company-report/summary', protect, getCompaniesSummaryReport);
 router.get('/stock-accounts/company-report/monthly', protect, getCompanyMonthWiseReport);
 router.get('/stock-accounts/company-report/daily', protect, getCompanyDateWiseReport);
