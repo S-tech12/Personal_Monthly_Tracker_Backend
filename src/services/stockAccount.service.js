@@ -9,10 +9,12 @@ import {
   getIstMarketWindowInfo,
   fetchTejhqClosingPrice,
   fetchTejhqLatestPreviousClosingPrice,
+  fetchTejhqClosingPriceRange,
   shiftIsoDateDays,
   MARKET_HOURS_RESTRICTED_MESSAGE,
   DATA_NOT_AVAILABLE_MESSAGE
 } from './tejhq.service.js';
+import { createStockSale } from './stockSale.service.js';
 
 const normalizeSymbolAndExchange = (rawSymbol, rawExchange, { required = false } = {}) => {
   const symbol = typeof rawSymbol === 'string' ? rawSymbol.trim().toUpperCase() : '';
@@ -776,6 +778,263 @@ export const updateAccountTodayPrices = async (
     skipped,
     dailyReturn: dailyReturnSaved,
     message,
+    accountDetail
+  };
+};
+
+/**
+ * Adds a historical stock purchase + optional multiple sell entries in chronological
+ * FIFO order, then fetches historical closing prices from TejHQ using:
+ *   fromDate = buyDate
+ *   toDate   = (lastSellDate - 1 day) when fully sold, else today (IST)
+ * Saves all valid prices into StockPriceHistory via upsert (no duplicates) and syncs
+ * the holding's latest currentPrice/currentValue.
+ */
+export const addPreviousTradingData = async (
+  userId,
+  payload,
+  { now = new Date(), fetchImpl = globalThis.fetch } = {}
+) => {
+  const {
+    accountId,
+    stockName,
+    symbol: rawSymbol,
+    exchange: rawExchange,
+    buyDate: rawBuyDate,
+    buyQty: rawBuyQty,
+    buyPrice: rawBuyPrice,
+    currentPrice: rawCurrentPrice,
+    status: rawStatus,
+    sells: rawSells = [],
+    notes = ''
+  } = payload || {};
+
+  if (!accountId || !mongoose.Types.ObjectId.isValid(accountId)) {
+    throw createHttpError(400, 'Valid account ID is required');
+  }
+  const account = await IpoAccount.findOne({ _id: accountId, userId }).lean();
+  if (!account) {
+    throw createHttpError(404, 'Account not found');
+  }
+
+  const cleanName = typeof stockName === 'string' ? stockName.trim() : '';
+  if (!cleanName) {
+    throw createHttpError(400, 'Company name is required');
+  }
+
+  const { symbol, exchange } = normalizeSymbolAndExchange(rawSymbol, rawExchange, {
+    required: true
+  });
+
+  const buyQty = Number(rawBuyQty);
+  if (!Number.isInteger(buyQty) || buyQty < 1) {
+    throw createHttpError(400, 'Buy quantity must be a positive integer');
+  }
+  const buyPrice = Number(rawBuyPrice);
+  if (!Number.isFinite(buyPrice) || buyPrice < 0) {
+    throw createHttpError(400, 'Buy price must be 0 or greater');
+  }
+
+  const todayIst = toIstDateString(now);
+  const buyDate = rawBuyDate ? toIstDateString(rawBuyDate) : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(buyDate)) {
+    throw createHttpError(400, 'Valid buy date (YYYY-MM-DD) is required');
+  }
+  if (buyDate > todayIst) {
+    throw createHttpError(400, 'Buy date cannot be in the future');
+  }
+
+  // Validate sell rows
+  const cleanSells = [];
+  if (Array.isArray(rawSells)) {
+    for (let i = 0; i < rawSells.length; i += 1) {
+      const s = rawSells[i];
+      if (!s) continue;
+      const qtyRaw = s.quantity ?? s.qty;
+      const priceRaw = s.sellPrice ?? s.price;
+      const dateRaw = s.saleDate ?? s.date;
+      // Ignore completely blank row
+      if ((qtyRaw === '' || qtyRaw === undefined || qtyRaw === null) &&
+          (priceRaw === '' || priceRaw === undefined || priceRaw === null) &&
+          (!dateRaw || String(dateRaw).trim() === '')) {
+        continue;
+      }
+      const qty = Number(qtyRaw);
+      const sellPrice = Number(priceRaw);
+      const saleDate = dateRaw ? toIstDateString(dateRaw) : '';
+
+      if (!Number.isInteger(qty) || qty < 1) {
+        throw createHttpError(400, `Sell row ${i + 1}: Sell quantity must be a positive integer`);
+      }
+      if (!Number.isFinite(sellPrice) || sellPrice <= 0) {
+        throw createHttpError(400, `Sell row ${i + 1}: Sell price must be greater than 0`);
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(saleDate)) {
+        throw createHttpError(400, `Sell row ${i + 1}: Valid sell date is required`);
+      }
+      if (saleDate > todayIst) {
+        throw createHttpError(400, `Sell row ${i + 1}: Sell date cannot be in the future`);
+      }
+      if (saleDate < buyDate) {
+        throw createHttpError(400, `Sell row ${i + 1}: Sell date (${saleDate}) cannot be before buy date (${buyDate})`);
+      }
+      cleanSells.push({ quantity: qty, sellPrice, saleDate });
+    }
+  }
+
+  cleanSells.sort((a, b) => a.saleDate.localeCompare(b.saleDate));
+  const totalSoldQty = cleanSells.reduce((sum, s) => sum + s.quantity, 0);
+  if (totalSoldQty > buyQty) {
+    throw createHttpError(
+      400,
+      `Total sell quantity (${totalSoldQty}) cannot exceed buy quantity (${buyQty})`
+    );
+  }
+
+  const holdingQty = buyQty - totalSoldQty;
+  const hasManualCurrentPrice =
+    rawCurrentPrice !== undefined && rawCurrentPrice !== null && String(rawCurrentPrice).trim() !== '';
+  const manualCurrentPrice = hasManualCurrentPrice ? Number(rawCurrentPrice) : null;
+  if (manualCurrentPrice !== null && (!Number.isFinite(manualCurrentPrice) || manualCurrentPrice < 0)) {
+    throw createHttpError(400, 'Current price must be 0 or greater');
+  }
+
+  const effectiveStatus = holdingQty === 0 ? 'sold' : rawStatus === 'sold' ? 'sold' : 'holding';
+
+  // Fetch historical prices from TejHQ BEFORE mutating holding so we know initial currentPrice
+  const priceFromDate = buyDate;
+  const lastSellDate = cleanSells.length > 0 ? cleanSells[cleanSells.length - 1].saleDate : null;
+  // User rule: if fully sold, toDate = sellingDate - 1 day (avoid noisy close on sell day).
+  // If shares remain held, fetch up to today (IST) so current value reflects latest close.
+  const priceToDate =
+    holdingQty === 0 && lastSellDate
+      ? shiftIsoDateDays(lastSellDate, -1)
+      : todayIst;
+
+  const priceRangeResult = await fetchTejhqClosingPriceRange({
+    exchange: exchange.toLowerCase(),
+    symbol,
+    fromDate: priceFromDate,
+    toDate: priceToDate,
+    fetchImpl
+  });
+
+  const fetchedRows = priceRangeResult.ok ? priceRangeResult.rows : [];
+  const latestFetchedClose = fetchedRows.length > 0 ? fetchedRows[fetchedRows.length - 1].close : null;
+  const initialCurrentPrice =
+    manualCurrentPrice !== null
+      ? manualCurrentPrice
+      : latestFetchedClose !== null
+        ? latestFetchedClose
+        : buyPrice;
+
+  // 1. Create the holding with the ORIGINAL bought quantity
+  const createdHolding = await createStockHolding(userId, {
+    accountId: String(account._id),
+    stockName: cleanName,
+    symbol,
+    exchange,
+    quantity: buyQty,
+    buyPrice,
+    currentPrice: initialCurrentPrice,
+    status: 'holding',
+    purchaseDate: buyDate,
+    priceDate: buyDate,
+    notes: typeof notes === 'string' && notes.trim() ? notes.trim() : 'Previous trading data import'
+  });
+
+  // 2. Replay each sale chronologically via createStockSale (FIFO)
+  const createdSales = [];
+  try {
+    for (const s of cleanSells) {
+      const saleRes = await createStockSale(userId, {
+        accountId: String(account._id),
+        companyName: cleanName,
+        sharesSold: s.quantity,
+        sellPrice: s.sellPrice,
+        saleDate: s.saleDate,
+        totalCharges: 0,
+        allocationMethod: 'fifo',
+        notes: 'Previous trading data import'
+      });
+      createdSales.push(saleRes?.sale || saleRes);
+    }
+  } catch (err) {
+    // Cleanup created holding if no sales succeeded yet
+    if (createdSales.length === 0) {
+      await StockHolding.deleteOne({ _id: createdHolding._id, userId });
+    }
+    throw err;
+  }
+
+  // Ensure sold-out status matches cleanly
+  if (effectiveStatus === 'sold' && holdingQty === 0) {
+    await StockHolding.updateOne(
+      { _id: createdHolding._id, userId },
+      { $set: { status: 'sold' } }
+    );
+  }
+
+  // 3. Bulk upsert fetched TejHQ historical closing prices into StockPriceHistory
+  const normalizedCompany = cleanName.toLowerCase();
+  let pricesSavedCount = 0;
+  if (fetchedRows.length > 0) {
+    const ops = fetchedRows.map((r) => ({
+      updateOne: {
+        filter: { user: userId, normalizedCompany, date: r.date },
+        update: {
+          $set: {
+            company: cleanName,
+            price: r.close
+          }
+        },
+        upsert: true
+      }
+    }));
+    await StockPriceHistory.bulkWrite(ops);
+    pricesSavedCount = fetchedRows.length;
+  }
+
+  // 4. Sync final currentPrice & currentValue on remaining holding
+  if (holdingQty > 0) {
+    const finalCurrentPrice =
+      manualCurrentPrice !== null
+        ? manualCurrentPrice
+        : latestFetchedClose !== null
+          ? latestFetchedClose
+          : initialCurrentPrice;
+    await StockHolding.updateOne(
+      { _id: createdHolding._id, userId },
+      {
+        $set: {
+          currentPrice: finalCurrentPrice,
+          currentValue: Math.round(holdingQty * finalCurrentPrice * 100) / 100
+        }
+      }
+    );
+  }
+
+  const accountDetail = await getStockAccountDetail(userId, String(account._id));
+
+  return {
+    holdingId: String(createdHolding._id),
+    stockName: cleanName,
+    symbol,
+    exchange,
+    buyDate,
+    buyQty,
+    totalSoldQty,
+    holdingQty,
+    status: effectiveStatus,
+    salesCreatedCount: createdSales.length,
+    priceSync: {
+      ok: priceRangeResult.ok,
+      fromDate: priceFromDate,
+      toDate: priceToDate,
+      savedCount: pricesSavedCount,
+      latestPrice: latestFetchedClose,
+      error: priceRangeResult.ok ? null : priceRangeResult.reason
+    },
     accountDetail
   };
 };

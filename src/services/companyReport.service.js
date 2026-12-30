@@ -5,6 +5,7 @@ import dayjs from 'dayjs';
 import StockHolding from '../models/StockHolding.model.js';
 import StockSale from '../models/StockSale.model.js';
 import StockPriceHistory from '../models/StockPriceHistory.model.js';
+import CompanyAlias from '../models/CompanyAlias.model.js';
 import IpoAccount from '../models/IpoAccount.model.js';
 import User from '../models/User.model.js';
 import { transporter } from '../config/mailer.js';
@@ -74,6 +75,54 @@ const validateDateRange = (rawFrom, rawTo, fallbackFrom, fallbackTo) => {
     throw createHttpError(400, 'Date range cannot exceed 5 years');
   }
   return { from, to };
+};
+
+const toCoreCompanyName = (name) =>
+  String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\b(private|pvt|limited|ltd|india|incorporated|inc|corporation|corp|co)\b\.?/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+
+/**
+ * Resolves all StockPriceHistory rows belonging to a holding company:
+ * 1. Exact normalizedCompany match (highest priority on any date)
+ * 2. User-learned CompanyAlias entries targeting this company
+ * 3. Safe core-name match (e.g. "Jio Platforms Limited" -> "Jio Platforms India")
+ */
+const resolvePricesForCompany = (normCompany, allPrices = [], aliasMap = new Map()) => {
+  const targetCore = toCoreCompanyName(normCompany);
+  const exactByDate = new Map();
+  const fallbackByDate = new Map();
+
+  for (const p of allPrices) {
+    const pNorm = String(p.normalizedCompany || p.company || '').trim().toLowerCase();
+    if (!pNorm) continue;
+
+    if (pNorm === normCompany) {
+      exactByDate.set(p.date, p);
+      continue;
+    }
+
+    const aliasTarget = aliasMap.get(pNorm);
+    const matchesAlias = aliasTarget && aliasTarget.toLowerCase() === normCompany;
+    const pCore = toCoreCompanyName(pNorm);
+    const matchesCore = targetCore.length >= 4 && pCore === targetCore;
+
+    if (matchesAlias || matchesCore) {
+      // Alias wins over core match if both exist on same date
+      if (!fallbackByDate.has(p.date) || matchesAlias) {
+        fallbackByDate.set(p.date, p);
+      }
+    }
+  }
+
+  const merged = new Map(fallbackByDate);
+  for (const [d, p] of exactByDate.entries()) {
+    merged.set(d, p);
+  }
+  return Array.from(merged.values()).sort((a, b) => a.date.localeCompare(b.date));
 };
 
 const validateAccounts = async (userId, rawAccountIds, rawSingleAccountId = null) => {
@@ -347,12 +396,14 @@ export const getCompaniesReportSummary = async (userId, { accountId = '', combin
     saleQuery.accountId = { $in: accountIds };
   }
 
-  const [holdings, stockSales, accounts, prices] = await Promise.all([
+  const [holdings, stockSales, accounts, prices, aliases] = await Promise.all([
     StockHolding.find(holdingQuery).lean(),
     StockSale.find(saleQuery).lean(),
     IpoAccount.find({ userId }).select('_id nickname brokerName').lean(),
-    StockPriceHistory.find({ user: userId }).sort({ date: 1 }).lean()
+    StockPriceHistory.find({ user: userId }).sort({ date: 1 }).lean(),
+    CompanyAlias.find({ userId }).lean()
   ]);
+  const aliasMap = new Map(aliases.map((a) => [a.aliasNormalized, a.targetCompany]));
 
   const accountMap = new Map(accounts.map((a) => [String(a._id), a]));
   const groups = new Map();
@@ -400,7 +451,7 @@ export const getCompaniesReportSummary = async (userId, { accountId = '', combin
   for (const [groupKey, group] of groups.entries()) {
     const events = buildCompanyEvents(group.holdings, group.sales);
     const firstMonth = events.buys[0]?.date.slice(0, 7) || todayMonth;
-    const companyPrices = pricesByCompany.get(group.normalizedCompany) || [];
+    const companyPrices = resolvePricesForCompany(group.normalizedCompany, prices, aliasMap);
     const { summary } = computeMonthlyRowsForCompany(events, companyPrices, firstMonth, todayMonth);
 
     const currentPos = getPositionAtDate(events, '9999-12-31');
@@ -465,14 +516,15 @@ const fetchCompanyData = async (userId, companyName, accountIds = []) => {
     stockName: { $regex: new RegExp(`^${escaped}$`, 'i') }
   };
 
-  const [allCompanyHoldings, allCompanySales, prices, userAccounts] = await Promise.all([
+  const [allCompanyHoldings, allCompanySales, allUserPrices, aliases, userAccounts] = await Promise.all([
     StockHolding.find(allHoldingsQuery).lean(),
     StockSale.find({ userId, normalizedCompany: cleanCompany.toLowerCase() }).lean(),
-    StockPriceHistory.find({ user: userId, normalizedCompany: cleanCompany.toLowerCase() })
-      .sort({ date: 1 })
-      .lean(),
+    StockPriceHistory.find({ user: userId }).sort({ date: 1 }).lean(),
+    CompanyAlias.find({ userId }).lean(),
     IpoAccount.find({ userId }).select('_id nickname brokerName').lean()
   ]);
+  const aliasMap = new Map(aliases.map((a) => [a.aliasNormalized, a.targetCompany]));
+  const prices = resolvePricesForCompany(cleanCompany.toLowerCase(), allUserPrices, aliasMap);
 
   if (allCompanyHoldings.length === 0) {
     throw createHttpError(404, `No holdings found for "${cleanCompany}"`);

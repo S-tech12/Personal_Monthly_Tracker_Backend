@@ -314,3 +314,139 @@ export const fetchTejhqLatestPreviousClosingPrice = async ({
     close: Math.round(validRows[0].close * 100) / 100
   };
 };
+
+/**
+ * Fetches all valid daily closing prices for (exchange, symbol) in [fromDate, toDate] inclusive.
+ * Never throws on empty data or network issues; returns { ok, rows, code, reason }.
+ */
+export const fetchTejhqClosingPriceRange = async ({
+  exchange,
+  symbol,
+  fromDate,
+  toDate,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 20000
+}) => {
+  const cleanExchange = String(exchange || '').trim().toLowerCase();
+  const cleanSymbol = String(symbol || '').trim().toUpperCase();
+
+  if (cleanExchange !== 'nse' && cleanExchange !== 'bse') {
+    return {
+      ok: false,
+      rows: [],
+      code: 'INVALID_EXCHANGE',
+      reason: `Unsupported exchange "${exchange || ''}". Use NSE or BSE.`
+    };
+  }
+
+  if (!isValidTradingSymbol(cleanSymbol)) {
+    return {
+      ok: false,
+      rows: [],
+      code: 'INVALID_SYMBOL',
+      reason: `Invalid trading symbol "${symbol || ''}".`
+    };
+  }
+
+  if (!fromDate || !toDate || fromDate > toDate) {
+    return {
+      ok: true,
+      rows: [],
+      code: 'EMPTY_RANGE',
+      reason: 'Date range is empty (from date is after to date).'
+    };
+  }
+
+  const url = `${TEJHQ_BASE_URL}/${encodeURIComponent(cleanExchange)}/${encodeURIComponent(cleanSymbol)}?from=${encodeURIComponent(fromDate)}&to=${encodeURIComponent(toDate)}`;
+  const headers = { Accept: 'application/json' };
+  const apiKey = process.env.TEJHQ_API_KEY?.trim();
+  if (apiKey) {
+    headers['X-API-Key'] = apiKey;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      method: 'GET',
+      headers,
+      signal: controller.signal
+    });
+  } catch (err) {
+    const isTimeout = err?.name === 'AbortError';
+    return {
+      ok: false,
+      rows: [],
+      code: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+      reason: isTimeout
+        ? `Market API timed out for ${cleanExchange.toUpperCase()}:${cleanSymbol}.`
+        : `Failed to reach market API for ${cleanExchange.toUpperCase()}:${cleanSymbol}.`
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (response.status === 404) {
+    return {
+      ok: false,
+      rows: [],
+      code: 'SYMBOL_NOT_FOUND',
+      reason: `Symbol ${cleanSymbol} was not found on ${cleanExchange.toUpperCase()}.`
+    };
+  }
+
+  if (!response.ok) {
+    return {
+      ok: false,
+      rows: [],
+      code: 'API_ERROR',
+      reason: `Market API returned HTTP ${response.status} for ${cleanExchange.toUpperCase()}:${cleanSymbol}.`
+    };
+  }
+
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    return {
+      ok: false,
+      rows: [],
+      code: 'INVALID_RESPONSE',
+      reason: `Invalid JSON received from market API for ${cleanExchange.toUpperCase()}:${cleanSymbol}.`
+    };
+  }
+
+  const rawRows = Array.isArray(payload?.data) ? payload.data : [];
+  const rows = rawRows
+    .map((r) => ({
+      date: String(r?.date || '').slice(0, 10),
+      close: Number(r?.close),
+      rawClose: r?.close
+    }))
+    .filter(
+      (r) =>
+        /^\d{4}-\d{2}-\d{2}$/.test(r.date) &&
+        r.date >= fromDate &&
+        r.date <= toDate &&
+        r.rawClose !== null &&
+        r.rawClose !== undefined &&
+        Number.isFinite(r.close) &&
+        r.close > 0
+    )
+    .map((r) => ({
+      date: r.date,
+      close: Math.round(r.close * 100) / 100
+    }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  return {
+    ok: true,
+    exchange: cleanExchange,
+    symbol: cleanSymbol,
+    fromDate,
+    toDate,
+    rows
+  };
+};
